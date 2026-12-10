@@ -2,16 +2,18 @@
 // Linux: WebKitGTK · macOS: WKWebView · Windows: WebView2.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod linux_layout;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
-use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl,
-    WindowEvent,
-};
+#[cfg(not(target_os = "linux"))]
+use tauri::WindowEvent;
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl};
 
 /// Altura de la barra superior (pestañas + barra de direcciones), en píxeles lógicos.
 const CHROME_HEIGHT: f64 = 80.0;
@@ -181,7 +183,10 @@ fn spawn_view(app: &AppHandle, id: u32, url: Url) -> tauri::Result<Webview> {
             NewWindowResponse::Deny
         });
 
-    window.add_child(builder, pos, size)
+    let view = window.add_child(builder, pos, size)?;
+    #[cfg(target_os = "linux")]
+    linux_layout::adopt(&view, None);
+    Ok(view)
 }
 
 fn open_tab(app: &AppHandle, url: Option<Url>) -> tauri::Result<()> {
@@ -251,9 +256,13 @@ fn activate(app: &AppHandle, id: u32) -> tauri::Result<()> {
         let _ = v.hide();
     }
     if let Some(v) = show {
-        let (pos, size) = content_bounds(app);
-        let _ = v.set_position(pos);
-        let _ = v.set_size(size);
+        // En Linux el tamaño lo gestiona GTK (ver linux_layout).
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (pos, size) = content_bounds(app);
+            let _ = v.set_position(pos);
+            let _ = v.set_size(size);
+        }
         v.show()?;
         let _ = v.set_focus();
     }
@@ -360,7 +369,21 @@ fn eval_active(app: &AppHandle, js: &str) {
     }
 }
 
-/// Ajusta las webviews al nuevo tamaño de la ventana.
+/// Tamaño inicial: el 85 % del área útil del monitor, con 1200x800 como máximo.
+/// Evita ventanas más grandes que la pantalla en portátiles de 768 px de alto.
+fn fit_to_monitor(window: &tauri::Window) {
+    let Ok(Some(monitor)) = window.current_monitor() else {
+        return;
+    };
+    let area = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
+    let w = (area.width * 0.85).min(1200.0).max(480.0);
+    let h = (area.height * 0.85).min(800.0).max(320.0);
+    let _ = window.set_size(LogicalSize::new(w, h));
+    let _ = window.center();
+}
+
+/// Ajusta las webviews al nuevo tamaño de la ventana (macOS y Windows).
+#[cfg(not(target_os = "linux"))]
 fn relayout(app: &AppHandle) {
     let window = app.get_window("main").expect("ventana principal");
     let scale = window.scale_factor().unwrap_or(1.0);
@@ -573,17 +596,22 @@ fn main() {
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(480.0, 320.0)
                 .build()?;
+            fit_to_monitor(&window);
             let width = window
                 .inner_size()?
                 .to_logical::<f64>(window.scale_factor()?)
                 .width;
-            window.add_child(
+            let _ui = window.add_child(
                 WebviewBuilder::new("ui", WebviewUrl::App("index.html".into())),
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(width, CHROME_HEIGHT),
             )?;
+            #[cfg(target_os = "linux")]
+            linux_layout::adopt(&_ui, Some(CHROME_HEIGHT as i32));
 
+            #[cfg(not(target_os = "linux"))]
             let handle = app.handle().clone();
+            #[cfg(not(target_os = "linux"))]
             window.on_window_event(move |e| {
                 if matches!(e, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                     relayout(&handle);
