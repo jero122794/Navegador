@@ -19,7 +19,7 @@ jobs:
           # Runner Intel: la cola de Macs ARM se queda sin capacidad a menudo.
           # Se compila un binario universal (Intel + Apple Silicon) en un solo .dmg.
           - os: macos-15-intel
-            bundles: app,dmg
+            bundles: app
             args: --target universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
@@ -44,6 +44,19 @@ jobs:
       - name: Empaquetar
         working-directory: src-tauri
         run: cargo tauri build --bundles ${{ matrix.bundles }} ${{ matrix.args }}
+      # El .dmg de Tauri decora la imagen vía Finder y en los runners falla al expulsarla
+      # ("Resource busy"). Se crea directamente con hdiutil, con reintentos.
+      - name: Crear .dmg
+        if: runner.os == 'macOS'
+        run: |
+          base=src-tauri/target/universal-apple-darwin/release/bundle
+          mkdir -p "$base/dmg"
+          for i in 1 2 3; do
+            hdiutil create -volname Brisa -srcfolder "$base/macos/Brisa.app" -ov -format UDZO \
+              "$base/dmg/Brisa_universal.dmg" && break
+            echo "hdiutil falló (intento $i), reintentando"; sleep 10
+          done
+          test -f "$base/dmg/Brisa_universal.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: brisa-${{ runner.os }}
