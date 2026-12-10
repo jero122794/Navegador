@@ -1,0 +1,21 @@
+[package]
+name = "brisa"
+version = "0.1.0"
+edition = "2021"
+description = "Navegador ligero sobre el webview del sistema"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable", "devtools"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

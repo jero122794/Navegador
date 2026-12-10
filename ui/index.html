@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Brisa</title>
+<style>
+  :root {
+    --bg: #f3f3f4; --tab: #e4e4e7; --tab-active: #fff; --fg: #18181b; --muted: #71717a;
+    --border: #d4d4d8; --field: #fff; --accent: #2563eb;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #18181b; --tab: #27272a; --tab-active: #3f3f46; --fg: #f4f4f5; --muted: #a1a1aa;
+            --border: #3f3f46; --field: #27272a; --accent: #60a5fa; }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 80px; overflow: hidden; background: var(--bg); color: var(--fg);
+    font: 13px/1.2 system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif; user-select: none; }
+  #tabs { display: flex; gap: 2px; height: 36px; padding: 6px 6px 0; align-items: flex-end; }
+  .tab { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 200px; height: 30px;
+    padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; background: var(--tab); cursor: default; }
+  .tab[aria-selected="true"] { background: var(--tab-active); }
+  .tab.suspended .title { color: var(--muted); font-style: italic; }
+  .title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none;
+    animation: pulse 1s infinite alternate; }
+  @keyframes pulse { to { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+  button { all: unset; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px;
+    color: var(--fg); flex: none; }
+  button:hover { background: var(--tab); }
+  button:focus-visible, .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .tab button { width: 20px; height: 20px; color: var(--muted); }
+  .tab button:hover { background: var(--border); color: var(--fg); }
+  #bar { display: flex; gap: 4px; align-items: center; height: 44px; padding: 0 8px;
+    background: var(--tab-active); border-bottom: 1px solid var(--border); }
+  #address { flex: 1; height: 30px; padding: 0 12px; border-radius: 15px; border: 1px solid var(--border);
+    background: var(--field); color: var(--fg); font: inherit; outline: none; user-select: text; }
+  #address:focus { border-color: var(--accent); }
+  #mem { color: var(--muted); font-variant-numeric: tabular-nums; padding: 0 6px; white-space: nowrap; }
+  svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2;
+    stroke-linecap: round; stroke-linejoin: round; }
+</style>
+</head>
+<body>
+<div id="tabs" role="tablist" aria-label="Pestañas">
+  <button id="add" title="Nueva pestaña (Ctrl+T)" aria-label="Nueva pestaña">
+    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+</div>
+<div id="bar">
+  <button data-cmd="back" title="Atrás (Alt+←)" aria-label="Atrás">
+    <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+  <button data-cmd="forward" title="Adelante (Alt+→)" aria-label="Adelante">
+    <svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg></button>
+  <button id="reload" data-cmd="reload" title="Recargar (Ctrl+R)" aria-label="Recargar">
+    <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></svg></button>
+  <input id="address" type="text" spellcheck="false" autocomplete="off"
+         aria-label="Dirección o búsqueda" placeholder="Busca o escribe una dirección">
+  <span id="mem" title="Memoria total del navegador · pestañas activas / suspendidas"></span>
+  <button data-cmd="devtools" title="Herramientas de desarrollo (F12)" aria-label="Herramientas de desarrollo">
+    <svg viewBox="0 0 24 24"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg></button>
+</div>
+<script>
+  const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+  const $tabs = document.getElementById('tabs'), $add = document.getElementById('add');
+  const $address = document.getElementById('address'), $mem = document.getElementById('mem');
+  let state = { tabs: [], active: null }, editing = false;
+
+  function render() {
+    $tabs.querySelectorAll('.tab').forEach(n => n.remove());
+    for (const t of state.tabs) {
+      const el = document.createElement('div');
+      el.className = 'tab' + (t.suspended ? ' suspended' : '');
+      el.setAttribute('role', 'tab');
+      el.setAttribute('aria-selected', String(t.id === state.active));
+      el.tabIndex = t.id === state.active ? 0 : -1;
+      el.title = t.suspended ? t.title + ' (suspendida para ahorrar memoria)' : t.title;
+      if (t.loading) el.append(Object.assign(document.createElement('span'), { className: 'dot' }));
+      el.append(Object.assign(document.createElement('span'), { className: 'title', textContent: t.title || t.url }));
+      const close = document.createElement('button');
+      close.title = 'Cerrar pestaña (Ctrl+W)';
+      close.setAttribute('aria-label', 'Cerrar ' + (t.title || 'pestaña'));
+      close.innerHTML = '<svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+      close.onclick = e => { e.stopPropagation(); invoke('remove_tab', { id: t.id }); };
+      el.append(close);
+      el.onmousedown = e => { if (e.button === 1) { e.preventDefault(); invoke('remove_tab', { id: t.id }); } };
+      el.onclick = () => invoke('select_tab', { id: t.id });
+      $tabs.insertBefore(el, $add);
+    }
+    const cur = state.tabs.find(t => t.id === state.active);
+    if (cur && !editing) $address.value = cur.url.startsWith('https://duckduckgo.com/') && !cur.url.includes('?') ? '' : cur.url;
+    document.title = cur ? cur.title + ' — Brisa' : 'Brisa';
+  }
+
+  window.brisaUpdate = s => { state = s; render(); };
+  window.brisaFocusAddress = () => { $address.focus(); $address.select(); };
+
+  $address.addEventListener('focus', () => { editing = true; $address.select(); });
+  $address.addEventListener('blur', () => { editing = false; render(); });
+  $address.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { editing = false; invoke('navigate', { input: $address.value }); $address.blur(); }
+    if (e.key === 'Escape') { editing = false; render(); $address.blur(); }
+  });
+  $add.onclick = () => invoke('command', { name: 'new-tab' });
+  document.querySelectorAll('#bar button[data-cmd]').forEach(b =>
+    b.onclick = () => invoke('command', { name: b.dataset.cmd }));
+
+  addEventListener('keydown', e => {
+    const m = e.ctrlKey || e.metaKey, k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const map = { t: 'new-tab', w: 'close-tab', r: 'reload' };
+    let c = null;
+    if (k === 'F12' || (m && e.shiftKey && k === 'i')) c = 'devtools';
+    else if (m && k === 'l') { e.preventDefault(); window.brisaFocusAddress(); return; }
+    else if (m && k === 'Tab') c = e.shiftKey ? 'prev-tab' : 'next-tab';
+    else if (k === 'F5') c = 'reload';
+    else if (m && map[k]) c = map[k];
+    if (c) { e.preventDefault(); invoke('command', { name: c }); }
+  });
+
+  async function refreshMemory() {
+    try {
+      const m = await invoke('memory_usage');
+      const rss = m.rss_mb != null ? Math.round(m.rss_mb) + ' MB · ' : '';
+      $mem.textContent = rss + m.live + '/' + m.suspended;
+    } catch (_) {}
+  }
+  setInterval(refreshMemory, 3000);
+  refreshMemory();
+  invoke('ui_ready');
+</script>
+</body>
+</html>
