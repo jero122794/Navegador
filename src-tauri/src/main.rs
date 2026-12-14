@@ -87,6 +87,8 @@ struct Browser {
     next_id: u32,
     saver: bool,
     blocker: bool,
+    /// Webs donde no se bloquea (bloqueo-excepciones.txt).
+    exceptions: Vec<String>,
     /// Memoria real medida por el hilo de mantenimiento (solo Linux).
     mem_mb: Option<f64>,
 }
@@ -107,6 +109,10 @@ struct Snapshot {
     zoom: f64,
     saver: bool,
     blocker: bool,
+    /// Web de la pestaña activa, si admite excepción (tiene dominio).
+    site: Option<String>,
+    /// La web activa está en las excepciones del bloqueo.
+    site_allowed: bool,
     mem_mb: Option<f64>,
     live: usize,
     suspended: usize,
@@ -118,17 +124,20 @@ struct Snapshot {
 fn snapshot(app: &AppHandle) -> Snapshot {
     let b = app.state::<Shared>();
     let b = b.lock().unwrap();
-    let zoom = b
-        .active
-        .and_then(|id| b.tabs.iter().find(|t| t.info.id == id))
-        .map(|t| t.info.zoom)
-        .unwrap_or(1.0);
+    let current = b.active.and_then(|id| b.tabs.iter().find(|t| t.info.id == id));
+    let zoom = current.map(|t| t.info.zoom).unwrap_or(1.0);
+    let site = current.and_then(|t| blocker::site_of(&t.info.url));
+    let site_allowed = site
+        .as_deref()
+        .is_some_and(|s| blocker::is_allowed(s, &b.exceptions));
     Snapshot {
         tabs: b.tabs.iter().map(|t| t.info.clone()).collect(),
         active: b.active,
         zoom,
         saver: b.saver,
         blocker: b.blocker,
+        site,
+        site_allowed,
         mem_mb: b.mem_mb,
         live: b.views.len(),
         suspended: b.tabs.len().saturating_sub(b.views.len()),
@@ -470,6 +479,7 @@ fn run_command(app: &AppHandle, cmd: &str) {
         "zoom-in" => change_zoom(app, 1),
         "zoom-out" => change_zoom(app, -1),
         "zoom-reset" => change_zoom(app, 0),
+        "toggle-site-exception" => toggle_site_exception(app),
         "toggle-blocker" => {
             let on = app.state::<Shared>().lock().unwrap().blocker;
             set_blocker(app, !on);
@@ -516,6 +526,32 @@ fn apply_blocker_to_all(app: &AppHandle) {
     let _ = (views, enabled);
 }
 
+fn reload_active(app: &AppHandle) {
+    if let Some(v) = active_view(app) {
+        let _ = v.reload();
+    }
+}
+
+/// Permite o vuelve a bloquear anuncios en la web activa. Las excepciones forman parte de las
+/// reglas compiladas, así que se recompila el filtro (milisegundos) y se recarga la pestaña.
+fn toggle_site_exception(app: &AppHandle) {
+    let snap = snapshot(app);
+    let Some(site) = snap.site else {
+        return;
+    };
+    let Ok(exceptions) = blocker::set_exception(&site, !snap.site_allowed) else {
+        return;
+    };
+    app.state::<Shared>().lock().unwrap().exceptions = exceptions.clone();
+    #[cfg(target_os = "linux")]
+    {
+        let rules = blocker::rules_with(&exceptions);
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || linux_blocker::compile(&app2, rules, true));
+    }
+    push_ui(app);
+}
+
 /// Activa o desactiva el bloqueo, lo guarda y recarga la pestaña activa para que se note.
 fn set_blocker(app: &AppHandle, enable: bool) {
     let mut s = settings::load();
@@ -523,9 +559,7 @@ fn set_blocker(app: &AppHandle, enable: bool) {
     let _ = settings::save(&s);
     app.state::<Shared>().lock().unwrap().blocker = enable;
     apply_blocker_to_all(app);
-    if let Some(v) = active_view(app) {
-        let _ = v.reload();
-    }
+    reload_active(app);
     push_ui(app);
 }
 
@@ -894,6 +928,7 @@ fn main() {
     let browser = Browser {
         saver: settings.saver,
         blocker: settings.blocker,
+        exceptions: blocker::read_exceptions(),
         ..Default::default()
     };
 
@@ -919,7 +954,8 @@ fn main() {
             #[cfg(target_os = "linux")]
             {
                 native_bar::install(&window, app.handle())?;
-                linux_blocker::compile(app.handle(), blocker::current_rules());
+                let exceptions = app.state::<Shared>().lock().unwrap().exceptions.clone();
+                linux_blocker::compile(app.handle(), blocker::rules_with(&exceptions), false);
             }
 
             #[cfg(not(target_os = "linux"))]

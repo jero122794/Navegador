@@ -127,11 +127,59 @@ pub fn read_domain_file(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn current_rules() -> String {
-    rules_json(
-        &read_domain_file("bloqueo-extra.txt"),
-        &read_domain_file("bloqueo-excepciones.txt"),
-    )
+pub const EXCEPTIONS_FILE: &str = "bloqueo-excepciones.txt";
+
+pub fn read_exceptions() -> Vec<String> {
+    read_domain_file(EXCEPTIONS_FILE)
+}
+
+pub fn rules_with(exceptions: &[String]) -> String {
+    rules_json(&read_domain_file("bloqueo-extra.txt"), exceptions)
+}
+
+/// La web de una URL, tal como se guarda en las excepciones: el host sin «www.».
+pub fn site_of(url: &str) -> Option<String> {
+    let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    let site = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    valid_domain(&site).then_some(site)
+}
+
+/// Una web está permitida si ella o un dominio superior está en las excepciones.
+pub fn is_allowed(site: &str, exceptions: &[String]) -> bool {
+    exceptions
+        .iter()
+        .any(|e| site == e || site.ends_with(&format!(".{e}")))
+}
+
+/// Añade o quita una web del contenido del archivo de excepciones, conservando los comentarios.
+fn edit_exceptions(content: &str, site: &str, allow: bool) -> String {
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|l| allow || l.split('#').next().unwrap_or("").trim() != site)
+        .map(str::to_owned)
+        .collect();
+    let present = lines.iter().any(|l| l.split('#').next().unwrap_or("").trim() == site);
+    if allow && !present {
+        if lines.is_empty() {
+            lines.push("# Webs donde Brisa no bloquea anuncios. Un dominio por línea.".into());
+        }
+        lines.push(site.to_owned());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Guarda el cambio en el archivo de excepciones y devuelve la lista resultante.
+pub fn set_exception(site: &str, allow: bool) -> std::io::Result<Vec<String>> {
+    let Some(dir) = crate::settings::config_dir() else {
+        return Ok(read_exceptions());
+    };
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(EXCEPTIONS_FILE);
+    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(&path, edit_exceptions(&content, site, allow))?;
+    Ok(read_exceptions())
 }
 
 #[cfg(test)]
@@ -155,6 +203,27 @@ mod tests {
         let last = rules.last().unwrap();
         assert_eq!(last["action"]["type"], "ignore-previous-rules");
         assert_eq!(last["trigger"]["if-domain"][0], "*periodico.es");
+    }
+
+    #[test]
+    fn web_de_una_url() {
+        assert_eq!(site_of("https://www.elpais.com/x?y").as_deref(), Some("elpais.com"));
+        assert_eq!(site_of("http://ads.test:8765/").as_deref(), Some("ads.test"));
+        assert_eq!(site_of("http://localhost:8765/"), None);
+        assert_eq!(site_of("about:blank"), None);
+        let exc = vec!["elpais.com".to_string()];
+        assert!(is_allowed("elpais.com", &exc));
+        assert!(is_allowed("cultura.elpais.com", &exc));
+        assert!(!is_allowed("noelpais.com", &exc));
+    }
+
+    #[test]
+    fn editar_excepciones_conserva_comentarios() {
+        let con = edit_exceptions("# mis webs\na.com\n", "b.com", true);
+        assert_eq!(con, "# mis webs\na.com\nb.com\n");
+        assert_eq!(edit_exceptions(&con, "b.com", true), con);
+        assert_eq!(edit_exceptions(&con, "a.com", false), "# mis webs\nb.com\n");
+        assert!(edit_exceptions("", "c.com", true).ends_with("c.com\n"));
     }
 
     #[test]

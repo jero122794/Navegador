@@ -32,7 +32,10 @@ struct Bar {
     address: gtk::Entry,
     zoom: gtk::Button,
     saver: gtk::ToggleButton,
-    blocker: gtk::ToggleButton,
+    blocker: gtk::MenuButton,
+    blocker_label: gtk::Label,
+    blocker_global: gtk::CheckButton,
+    blocker_site: gtk::CheckButton,
     mem: gtk::Label,
     window: gtk::ApplicationWindow,
     last_tabs: Vec<TabInfo>,
@@ -161,20 +164,45 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
     }
     nav.pack_start(&saver, false, false, 0);
 
-    let blocker = gtk::ToggleButton::with_label("Bloqueo");
+    // Bloqueo: botón con menú. Global y excepción para la web actual.
+    let blocker = gtk::MenuButton::new();
     blocker.set_relief(gtk::ReliefStyle::None);
     blocker.set_focus_on_click(false);
-    blocker.set_tooltip_text(Some(
-        "Bloquea anuncios y rastreadores de terceros. Al cambiarlo, la pestaña actual se recarga.",
-    ));
+    blocker.set_tooltip_text(Some("Bloqueo de anuncios y rastreadores"));
+    let blocker_label = gtk::Label::new(Some("Bloqueo"));
+    blocker.add(&blocker_label);
+
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    menu.set_border_width(12);
+    let blocker_global = gtk::CheckButton::with_label("Bloquear anuncios y rastreadores");
+    let blocker_site = gtk::CheckButton::with_label("Permitir anuncios en esta web");
+    let hint = gtk::Label::new(Some("Al cambiar una opción, la pestaña se recarga."));
+    hint.style_context().add_class("dim-label");
+    hint.set_xalign(0.0);
+    menu.pack_start(&blocker_global, false, false, 0);
+    menu.pack_start(&blocker_site, false, false, 0);
+    menu.pack_start(&hint, false, false, 0);
+    menu.show_all();
+    let popover = gtk::Popover::new(Some(&blocker));
+    popover.add(&menu);
+    blocker.set_popover(Some(&popover));
     {
         let app = app.clone();
-        blocker.connect_toggled(move |t| {
+        blocker_global.connect_toggled(move |t| {
             if UPDATING.with(Cell::get) {
                 return;
             }
             let enable = t.is_active();
             spawn(&app, move |a| crate::set_blocker(a, enable));
+        });
+    }
+    {
+        let app = app.clone();
+        blocker_site.connect_toggled(move |_| {
+            if UPDATING.with(Cell::get) {
+                return;
+            }
+            spawn(&app, |a| crate::run_command(a, "toggle-site-exception"));
         });
     }
     nav.pack_start(&blocker, false, false, 0);
@@ -221,6 +249,9 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
             zoom,
             saver,
             blocker,
+            blocker_label,
+            blocker_global,
+            blocker_site,
             mem,
             window: gtk_window,
             last_tabs: Vec::new(),
@@ -319,7 +350,20 @@ pub fn update(app: &AppHandle, snap: &Snapshot) {
         });
         bar.zoom.set_label(&format!("{} %", (snap.zoom * 100.0).round()));
         bar.saver.set_active(snap.saver);
-        bar.blocker.set_active(snap.blocker);
+        bar.blocker_global.set_active(snap.blocker);
+        bar.blocker_site.set_active(snap.site_allowed);
+        bar.blocker_site.set_sensitive(snap.blocker && snap.site.is_some());
+        bar.blocker_site.set_label(&match &snap.site {
+            Some(site) => format!("Permitir anuncios en {site}"),
+            None => "Permitir anuncios en esta web".into(),
+        });
+        let (text, tip) = match (snap.blocker, snap.site_allowed, &snap.site) {
+            (false, _, _) => ("Sin bloqueo", "El bloqueo de anuncios está desactivado".to_string()),
+            (true, true, Some(site)) => ("Permitido aquí", format!("Anuncios permitidos en {site}")),
+            _ => ("Bloqueo", "Bloqueando anuncios y rastreadores de terceros".to_string()),
+        };
+        bar.blocker_label.set_text(text);
+        bar.blocker.set_tooltip_text(Some(&tip));
         let mem = snap.mem_mb.map(|m| format!("{m:.0} MB · ")).unwrap_or_default();
         bar.mem.set_text(&format!("{mem}{}/{}", snap.live, snap.suspended));
     });

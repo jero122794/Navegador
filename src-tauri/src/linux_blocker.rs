@@ -29,15 +29,17 @@ fn store_dir() -> Option<String> {
     dir.to_str().map(str::to_owned)
 }
 
-/// Compila las reglas. Debe llamarse en el hilo principal.
-pub fn compile(app: &AppHandle, rules_json: String) {
+/// Compila las reglas y las aplica a todas las pestañas al terminar.
+/// Con `reload_active`, recarga la pestaña activa para que el cambio se vea.
+/// Debe llamarse en el hilo principal.
+pub fn compile(app: &AppHandle, rules_json: String, reload_active: bool) {
     let Some(dir) = store_dir().and_then(|d| CString::new(d).ok()) else {
         eprintln!("Brisa: sin directorio de caché, el bloqueo queda desactivado");
         return;
     };
     let id = CString::new("brisa").expect("identificador sin NUL");
     let bytes = glib::Bytes::from_owned(rules_json.into_bytes());
-    let data = Box::into_raw(Box::new(app.clone())) as gpointer;
+    let data = Box::into_raw(Box::new((app.clone(), reload_active))) as gpointer;
     // SAFETY: punteros válidos durante la llamada; GLib copia el identificador y toma una
     // referencia a los bytes y al almacén mientras dura la operación asíncrona.
     unsafe {
@@ -60,8 +62,8 @@ unsafe extern "C" fn on_saved(
     result: *mut gio_sys::GAsyncResult,
     data: gpointer,
 ) {
-    // SAFETY: `data` es el Box<AppHandle> creado en `compile`; se recupera una sola vez.
-    let app = unsafe { Box::from_raw(data as *mut AppHandle) };
+    // SAFETY: `data` es el Box creado en `compile`; se recupera una sola vez.
+    let (app, reload_active) = *unsafe { Box::from_raw(data as *mut (AppHandle, bool)) };
     let mut error = ptr::null_mut();
     // SAFETY: `source` es el almacén de la operación y `result` su resultado.
     let filter = unsafe {
@@ -83,6 +85,9 @@ unsafe extern "C" fn on_saved(
         unsafe { wk::webkit_user_content_filter_unref(old) };
     }
     crate::apply_blocker_to_all(&app);
+    if reload_active {
+        crate::reload_active(&app);
+    }
 }
 
 /// Activa o desactiva el bloqueo en una webview. Si el filtro aún no está compilado,
