@@ -518,6 +518,8 @@ fn restart_keeping_tabs(app: &AppHandle, saver: bool) {
     } else {
         cmd.env_remove("WEBKIT_DISABLE_COMPOSITING_MODE");
     }
+    // El ajuste recién guardado manda: un BRISA_SAVER heredado lo anularía.
+    cmd.env_remove("BRISA_SAVER");
     if cmd.spawn().is_ok() {
         app.exit(0);
     }
@@ -546,8 +548,11 @@ fn navigate_input(app: &AppHandle, input: &str) {
 }
 
 /// Pestañas de la línea de órdenes: URLs y, opcionalmente, `--active=N` (tras un reinicio).
+/// Con `--all-tabs-live` se cargan todas (para comparar memoria con otros navegadores);
+/// si no, solo la activa y el resto queda suspendido.
 fn startup_tabs(app: &AppHandle) {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let all_live = args.iter().any(|a| a == "--all-tabs-live");
     let active: usize = args
         .iter()
         .find_map(|a| a.strip_prefix("--active="))
@@ -563,6 +568,16 @@ fn startup_tabs(app: &AppHandle) {
         return;
     }
     let active = active.min(urls.len() - 1);
+    if all_live {
+        for url in urls {
+            let _ = open_tab(app, Some(url));
+        }
+        let id = app.state::<Shared>().lock().unwrap().tabs.get(active).map(|t| t.info.id);
+        if let Some(id) = id {
+            let _ = activate(app, id);
+        }
+        return;
+    }
     for (i, url) in urls.into_iter().enumerate() {
         if i == active {
             let _ = open_tab(app, Some(url));

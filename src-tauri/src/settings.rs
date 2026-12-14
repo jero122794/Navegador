@@ -28,10 +28,15 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Settings {
-    path()
+    let mut s: Settings = path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // BRISA_SAVER=1/0 fuerza el modo sin tocar el archivo (lo usa scripts/medir.sh).
+    if let Ok(v) = std::env::var("BRISA_SAVER") {
+        s.saver = v == "1";
+    }
+    s
 }
 
 pub fn save(settings: &Settings) -> std::io::Result<()> {

@@ -70,6 +70,16 @@ Ajustes (src-tauri/src/settings.rs): ~/.config/brisa/settings.json en Linux
 
 **Seguridad:** las páginas web no tienen acceso IPC. Los atajos de teclado dentro de una página navegan a `brisa://cmd/<acción>`, una URL que el núcleo intercepta y cancela. Una web podría disparar esas acciones (abrir o cerrar pestañas, abrir el inspector), pero nada más.
 
+## Medir y comparar
+
+`scripts/medir.sh` abre las mismas webs en Brisa (normal y en modo ahorro), Firefox y Chrome/Chromium, cada uno con un perfil nuevo y vacío. Espera a que carguen y muestra la memoria real (PSS) de cada uno:
+
+```bash
+scripts/medir.sh                               # webs por defecto
+scripts/medir.sh https://a.com https://b.com   # tus webs
+ESPERA=45 NAVEGADORES="brisa firefox" scripts/medir.sh
+```
+
 ## Mediciones (Linux, release, entorno sin GPU)
 
 Memoria real (PSS) con 1 pestaña sencilla, medida dos veces en cada caso:
