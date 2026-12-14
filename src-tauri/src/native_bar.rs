@@ -32,6 +32,7 @@ struct Bar {
     address: gtk::Entry,
     zoom: gtk::Button,
     saver: gtk::ToggleButton,
+    blocker: gtk::ToggleButton,
     mem: gtk::Label,
     window: gtk::ApplicationWindow,
     last_tabs: Vec<TabInfo>,
@@ -160,6 +161,24 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
     }
     nav.pack_start(&saver, false, false, 0);
 
+    let blocker = gtk::ToggleButton::with_label("Bloqueo");
+    blocker.set_relief(gtk::ReliefStyle::None);
+    blocker.set_focus_on_click(false);
+    blocker.set_tooltip_text(Some(
+        "Bloquea anuncios y rastreadores de terceros. Al cambiarlo, la pestaña actual se recarga.",
+    ));
+    {
+        let app = app.clone();
+        blocker.connect_toggled(move |t| {
+            if UPDATING.with(Cell::get) {
+                return;
+            }
+            let enable = t.is_active();
+            spawn(&app, move |a| crate::set_blocker(a, enable));
+        });
+    }
+    nav.pack_start(&blocker, false, false, 0);
+
     let mem = gtk::Label::new(None);
     mem.style_context().add_class("brisa-mem");
     mem.set_tooltip_text(Some("Memoria real de Brisa · pestañas activas / suspendidas"));
@@ -201,6 +220,7 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
             address,
             zoom,
             saver,
+            blocker,
             mem,
             window: gtk_window,
             last_tabs: Vec::new(),
@@ -299,6 +319,7 @@ pub fn update(app: &AppHandle, snap: &Snapshot) {
         });
         bar.zoom.set_label(&format!("{} %", (snap.zoom * 100.0).round()));
         bar.saver.set_active(snap.saver);
+        bar.blocker.set_active(snap.blocker);
         let mem = snap.mem_mb.map(|m| format!("{m:.0} MB · ")).unwrap_or_default();
         bar.mem.set_text(&format!("{mem}{}/{}", snap.live, snap.suspended));
     });

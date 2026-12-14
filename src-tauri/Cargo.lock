@@ -152,6 +152,8 @@ dependencies = [
 name = "brisa"
 version = "0.1.0"
 dependencies = [
+ "gio-sys",
+ "gobject-sys",
  "gtk",
  "serde",
  "serde_json",
@@ -159,6 +161,7 @@ dependencies = [
  "tauri-build",
  "url",
  "webkit2gtk",
+ "webkit2gtk-sys",
 ]
 
 [[package]]

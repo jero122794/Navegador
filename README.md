@@ -21,6 +21,15 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
   - En todas las plataformas, las pestañas inactivas se suspenden al minuto en lugar de a los 5 minutos.
   - En Linux, además, desactiva la composición por GPU y reduce al mínimo la caché del motor. WebKitGTK solo lee esos ajustes al arrancar, así que Brisa se reinicia: conserva las pestañas y carga solo la activa.
 
+- **Bloqueo de anuncios y rastreadores** (botón «Bloqueo», activado por defecto). De momento solo en Linux:
+  - Usa los filtros de contenido nativos de WebKit: las peticiones se cortan antes de salir, sin JavaScript ni coste por página.
+  - Lista propia de unos 50 dominios de anuncios y analítica (`src-tauri/src/blocker.rs`). Solo se aplica a peticiones de terceros, así que las webs de esos dominios siguen funcionando.
+  - En `~/.config/brisa/` puedes crear dos archivos, con un dominio por línea y `#` para comentarios:
+    - `bloqueo-extra.txt`: dominios adicionales que bloquear.
+    - `bloqueo-excepciones.txt`: webs donde no se bloquea nada.
+
+    Los cambios en estos archivos se aplican al reiniciar Brisa.
+
 ### Atajos
 
 | Acción | Atajo |
@@ -99,7 +108,7 @@ Estas cifras salen de una pantalla virtual con renderizado por software, que inf
 
 1. ~~Ventana, pestañas, navegación, inspector y suspensión~~
 2. ~~Barra nativa GTK, modo ahorro y zoom~~. Pendiente: medición en hardware real y barra nativa AppKit en macOS
-3. Bloqueo de anuncios y trackers (formato de reglas de WebKit, compartido entre Linux y macOS)
+3. ~~Bloqueo de anuncios y rastreadores en Linux~~. Pendiente: macOS (WKContentRuleList, con las mismas reglas) y excepción por web desde la barra
 4. Historial, favoritos, descargas y restauración de sesión
 
 ## Limitaciones conocidas

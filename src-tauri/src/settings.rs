@@ -6,12 +6,28 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Modo ahorro: sin composición por GPU (Linux), caché del motor mínima (Linux)
     /// y suspensión de pestañas al minuto (todas las plataformas).
     pub saver: bool,
+    /// Bloqueo de anuncios y rastreadores (de momento solo en Linux).
+    pub blocker: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            saver: false,
+            blocker: true,
+        }
+    }
+}
+
+/// Directorio de configuración de Brisa: ajustes y listas de bloqueo del usuario.
+pub fn config_dir() -> Option<PathBuf> {
+    path().and_then(|p| p.parent().map(PathBuf::from))
 }
 
 fn path() -> Option<PathBuf> {

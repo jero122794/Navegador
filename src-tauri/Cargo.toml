@@ -16,6 +16,9 @@ url = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 webkit2gtk = "3.1"
+webkit2gtk-sys = { version = "3.1", features = ["v2_24"] }
+gio-sys = "0.22"
+gobject-sys = "0.22"
 
 [profile.release]
 opt-level = "s"

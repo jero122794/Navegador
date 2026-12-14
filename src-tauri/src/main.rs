@@ -2,6 +2,9 @@
 // Linux: WebKitGTK · macOS: WKWebView · Windows: WebView2.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod blocker;
+#[cfg(target_os = "linux")]
+mod linux_blocker;
 #[cfg(target_os = "linux")]
 mod linux_layout;
 #[cfg(target_os = "linux")]
@@ -83,6 +86,7 @@ struct Browser {
     active: Option<u32>,
     next_id: u32,
     saver: bool,
+    blocker: bool,
     /// Memoria real medida por el hilo de mantenimiento (solo Linux).
     mem_mb: Option<f64>,
 }
@@ -102,6 +106,7 @@ struct Snapshot {
     /// Zoom de la pestaña activa.
     zoom: f64,
     saver: bool,
+    blocker: bool,
     mem_mb: Option<f64>,
     live: usize,
     suspended: usize,
@@ -123,6 +128,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         active: b.active,
         zoom,
         saver: b.saver,
+        blocker: b.blocker,
         mem_mb: b.mem_mb,
         live: b.views.len(),
         suspended: b.tabs.len().saturating_sub(b.views.len()),
@@ -274,9 +280,15 @@ fn spawn_view(app: &AppHandle, id: u32, url: Url) -> tauri::Result<Webview> {
     #[cfg(target_os = "linux")]
     {
         linux_layout::adopt(&view, None);
-        if app.state::<Shared>().lock().unwrap().saver {
+        let (saver, blocker) = {
+            let b = app.state::<Shared>();
+            let b = b.lock().unwrap();
+            (b.saver, b.blocker)
+        };
+        if saver {
             linux_layout::set_low_memory(&view);
         }
+        linux_blocker::set_enabled(&view, blocker);
     }
     Ok(view)
 }
@@ -458,6 +470,10 @@ fn run_command(app: &AppHandle, cmd: &str) {
         "zoom-in" => change_zoom(app, 1),
         "zoom-out" => change_zoom(app, -1),
         "zoom-reset" => change_zoom(app, 0),
+        "toggle-blocker" => {
+            let on = app.state::<Shared>().lock().unwrap().blocker;
+            set_blocker(app, !on);
+        }
         "toggle-saver" => {
             let on = app.state::<Shared>().lock().unwrap().saver;
             set_saver(app, !on);
@@ -483,6 +499,34 @@ fn run_command(app: &AppHandle, cmd: &str) {
         "stop" => eval_active(app, "window.stop()"),
         _ => {}
     }
+}
+
+/// Aplica el estado del bloqueador a todas las pestañas vivas (al compilar o al cambiarlo).
+fn apply_blocker_to_all(app: &AppHandle) {
+    let (views, enabled) = {
+        let state = app.state::<Shared>();
+        let b = state.lock().unwrap();
+        (b.views.values().cloned().collect::<Vec<_>>(), b.blocker)
+    };
+    #[cfg(target_os = "linux")]
+    for v in &views {
+        linux_blocker::set_enabled(v, enabled);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (views, enabled);
+}
+
+/// Activa o desactiva el bloqueo, lo guarda y recarga la pestaña activa para que se note.
+fn set_blocker(app: &AppHandle, enable: bool) {
+    let mut s = settings::load();
+    s.blocker = enable;
+    let _ = settings::save(&s);
+    app.state::<Shared>().lock().unwrap().blocker = enable;
+    apply_blocker_to_all(app);
+    if let Some(v) = active_view(app) {
+        let _ = v.reload();
+    }
+    push_ui(app);
 }
 
 /// Activa o desactiva el modo ahorro y lo guarda.
@@ -849,6 +893,7 @@ fn main() {
     }
     let browser = Browser {
         saver: settings.saver,
+        blocker: settings.blocker,
         ..Default::default()
     };
 
@@ -872,7 +917,10 @@ fn main() {
 
             // Linux: barra nativa GTK. Ahorra el proceso de WebKit que necesitaba la barra HTML.
             #[cfg(target_os = "linux")]
-            native_bar::install(&window, app.handle())?;
+            {
+                native_bar::install(&window, app.handle())?;
+                linux_blocker::compile(app.handle(), blocker::current_rules());
+            }
 
             #[cfg(not(target_os = "linux"))]
             {
