@@ -93,6 +93,8 @@ struct Browser {
     exceptions: Vec<String>,
     /// Las pestañas iniciales ya están abiertas: a partir de aquí se guarda la sesión.
     started: bool,
+    /// La ejecución anterior terminó en un fallo: la sesión se restaura sin cargar páginas.
+    crashed: bool,
     /// Memoria real medida por el hilo de mantenimiento (solo Linux).
     mem_mb: Option<f64>,
 }
@@ -396,6 +398,32 @@ fn save_session(app: &AppHandle) {
     }
 }
 
+/// Tras un fallo: restaura todas las pestañas sin cargar ninguna, para que la página que
+/// tumbó Brisa no lo vuelva a tumbar al arrancar. Se cargan cuando el usuario las abre.
+fn restore_session_safe(app: &AppHandle, session: store::Session) {
+    let active = session.active.min(session.tabs.len() - 1);
+    for t in session.tabs {
+        if let Ok(url) = Url::parse(&t.url) {
+            add_suspended_tab(app, url, Some(t.title), t.zoom);
+        }
+    }
+    {
+        let state = app.state::<Shared>();
+        let mut b = state.lock().unwrap();
+        b.active = b.tabs.get(active.min(b.tabs.len().saturating_sub(1))).map(|t| t.info.id);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            native_bar::show_notice(
+                "Brisa se cerró inesperadamente. Tus pestañas se han restaurado sin cargar: \
+                 ábrelas cuando quieras.",
+            )
+        });
+    }
+    push_ui(app);
+}
+
 /// Reabre la sesión anterior: solo la pestaña activa se carga, el resto queda suspendido.
 fn restore_session(app: &AppHandle, session: store::Session) {
     let active = session.active.min(session.tabs.len() - 1);
@@ -633,11 +661,18 @@ fn run_command(app: &AppHandle, cmd: &str) {
         }
         "back" => eval_active(app, "history.back()"),
         "forward" => eval_active(app, "history.forward()"),
-        "reload" => {
-            if let Some(v) = active_view(app) {
+        "reload" => match active_view(app) {
+            Some(v) => {
                 let _ = v.reload();
             }
-        }
+            // Pestaña activa sin cargar: recargar es cargarla.
+            None => {
+                let active = app.state::<Shared>().lock().unwrap().active;
+                if let Some(id) = active {
+                    let _ = activate(app, id);
+                }
+            }
+        },
         "stop" => eval_active(app, "window.stop()"),
         _ => {}
     }
@@ -752,7 +787,25 @@ fn navigate_input(app: &AppHandle, input: &str) {
             let _ = v.set_focus();
         }
         None => {
-            let _ = open_tab(app, Some(url));
+            // La activa puede estar sin cargar (suspendida o restaurada tras un fallo):
+            // se carga ahí la nueva dirección en vez de abrir otra pestaña.
+            let suspended_active = {
+                let state = app.state::<Shared>();
+                let mut b = state.lock().unwrap();
+                let id = b.active;
+                id.and_then(|id| b.tab_mut(id)).map(|t| {
+                    t.info.url = url.to_string();
+                    t.info.id
+                })
+            };
+            match suspended_active {
+                Some(id) => {
+                    let _ = activate(app, id);
+                }
+                None => {
+                    let _ = open_tab(app, Some(url));
+                }
+            }
         }
     }
 }
@@ -774,7 +827,9 @@ fn startup_tabs(app: &AppHandle) {
         .map(|a| resolve_input(a))
         .collect();
     if urls.is_empty() {
+        let crashed = app.state::<Shared>().lock().unwrap().crashed;
         match store::Store::read_session() {
+            Some(session) if crashed => restore_session_safe(app, session),
             Some(session) => restore_session(app, session),
             None => {
                 let _ = open_tab(app, None);
@@ -1060,7 +1115,9 @@ fn main() {
     if settings.saver {
         std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
     }
+    let crashed = store::mark_running();
     let browser = Browser {
+        crashed,
         saver: settings.saver,
         blocker: settings.blocker,
         exceptions: blocker::read_exceptions(),
@@ -1130,8 +1187,14 @@ fn main() {
             std::thread::spawn(move || maintenance_loop(handle));
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error al iniciar Brisa");
+        .build(tauri::generate_context!())
+        .expect("error al iniciar Brisa")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                save_session(app);
+                store::mark_clean_exit();
+            }
+        });
 }
 
 #[cfg(test)]

@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 const SESSION_FILE: &str = "sesion.json";
 const HISTORY_FILE: &str = "historial.jsonl";
 const BOOKMARKS_FILE: &str = "favoritos.json";
+/// Marca de «Brisa en uso»: contiene el PID y se borra al cerrar bien.
+const RUNNING_FILE: &str = "en-uso";
 /// Por encima de este tamaño el historial se compacta al arrancar.
 const HISTORY_COMPACT_BYTES: u64 = 2 * 1024 * 1024;
 /// Entradas que se conservan al compactar.
@@ -84,6 +86,47 @@ fn file(name: &str) -> Option<PathBuf> {
     let dir = crate::settings::config_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(name))
+}
+
+/// ¿La ejecución anterior terminó en un fallo? Lo es si quedó su marca y su proceso ya no existe.
+/// Deja la marca de esta ejecución.
+pub fn mark_running() -> bool {
+    let Some(path) = file(RUNNING_FILE) else {
+        return false;
+    };
+    let crashed = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|pid| !process_alive(pid));
+    let _ = std::fs::write(&path, std::process::id().to_string());
+    crashed
+}
+
+/// Cierre limpio: se borra la marca, solo si es la de este proceso.
+pub fn mark_clean_exit() {
+    if let Some(path) = file(RUNNING_FILE) {
+        let ours = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            == Some(std::process::id());
+        if ours {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    if cfg!(target_os = "linux") {
+        // Vivo y siendo Brisa: un PID reutilizado por otro programa no cuenta.
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .is_ok_and(|c| c.trim() == "brisa")
+    } else {
+        // Sin /proc no se puede comprobar: se supone que no sigue vivo (el modo seguro no hace daño).
+        false
+    }
 }
 
 /// URLs que no merecen historial: internas, vacías o de datos.

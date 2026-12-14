@@ -43,6 +43,7 @@ struct Bar {
     star: gtk::Button,
     downloads: gtk::InfoBar,
     download_text: gtk::Label,
+    open_folder: Option<gtk::Button>,
     download_dir: std::path::PathBuf,
 }
 
@@ -238,7 +239,7 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
     download_text.set_xalign(0.0);
     download_text.set_ellipsize(EllipsizeMode::Middle);
     downloads.content_area().add(&download_text);
-    downloads.add_button("Abrir carpeta", gtk::ResponseType::Apply);
+    let open_folder = downloads.add_button("Abrir carpeta", gtk::ResponseType::Apply);
     downloads.connect_response(|bar, response| {
         if response == gtk::ResponseType::Apply {
             open_downloads_folder();
@@ -286,6 +287,7 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
             star,
             downloads,
             download_text,
+            open_folder,
             download_dir: crate::downloads::downloads_dir(),
             last_tabs: Vec::new(),
             last_active: None,
@@ -688,6 +690,9 @@ pub fn download_finished(name: &str, dir: &std::path::Path, success: bool) {
         // Estaba excluida de show_all() para no salir al arrancar: se habilita antes de mostrarla.
         bar.downloads.set_no_show_all(false);
         bar.downloads.show_all();
+        if let Some(b) = &bar.open_folder {
+            b.set_visible(true);
+        }
     });
 }
 
@@ -696,4 +701,24 @@ fn open_downloads_folder() {
     if let Some(uri) = dir.and_then(|d| gtk::glib::filename_to_uri(d, None).ok()) {
         let _ = gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE);
     }
+}
+
+// ---- Avisos ----
+
+/// Aviso informativo bajo la barra, con botón de cerrar. Reutiliza la barra de descargas.
+pub fn show_notice(text: &str) {
+    BAR.with(|b| {
+        let b = b.borrow();
+        let Some(bar) = b.as_ref() else {
+            return;
+        };
+        bar.downloads.set_message_type(gtk::MessageType::Warning);
+        bar.download_text.set_text(text);
+        bar.downloads.set_no_show_all(false);
+        bar.downloads.show_all();
+        // «Abrir carpeta» no tiene sentido en este aviso.
+        if let Some(b) = &bar.open_folder {
+            b.set_visible(false);
+        }
+    });
 }

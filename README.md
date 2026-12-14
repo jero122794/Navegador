@@ -31,7 +31,7 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
 
     Si editas los archivos a mano, los cambios se aplican al reiniciar Brisa.
 
-- **Sesión:** al reabrir Brisa vuelven tus pestañas, con su título y zoom. Solo se carga la activa; las demás vuelven suspendidas. Se guarda cada 5 segundos, así que también sobrevive a un cierre inesperado.
+- **Sesión:** al reabrir Brisa vuelven tus pestañas, con su título y zoom. Solo se carga la activa; las demás vuelven suspendidas. Se guarda cada 5 segundos, así que también sobrevive a un cierre inesperado. Si Brisa se cerró por un fallo, la sesión vuelve con **todas** las pestañas sin cargar y un aviso: así, la página que lo tumbó no lo vuelve a tumbar al arrancar. Cada pestaña se carga al abrirla, al recargarla (F5) o al escribir una dirección.
 - **Historial y autocompletado:** al escribir en la barra de direcciones se sugieren favoritos y páginas visitadas, ordenados por frecuencia y antigüedad de las visitas. Coincide con el título o con la URL.
 - **Favoritos:** estrella en la barra (Ctrl+D) y menú con la lista.
 - **Descargas:** van a tu carpeta de Descargas, sin sobrescribir archivos (`informe (1).zip`), y al terminar aparece un aviso con «Abrir carpeta».
