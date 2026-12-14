@@ -4,6 +4,9 @@
 
 #[cfg(target_os = "linux")]
 mod linux_layout;
+#[cfg(target_os = "linux")]
+mod native_bar;
+mod settings;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -13,7 +16,7 @@ use serde::Serialize;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 #[cfg(not(target_os = "linux"))]
 use tauri::WindowEvent;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
 
 /// Altura de la barra superior (pestañas + barra de direcciones), en píxeles lógicos.
 const CHROME_HEIGHT: f64 = 80.0;
@@ -21,6 +24,10 @@ const HOME_URL: &str = "https://duckduckgo.com/";
 const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
 /// Tiempo de inactividad tras el que se suspende una pestaña (configurable con BRISA_SUSPEND_SECS).
 const DEFAULT_SUSPEND_SECS: u64 = 300;
+/// En modo ahorro las pestañas inactivas se suspenden antes.
+const SAVER_SUSPEND_SECS: u64 = 60;
+/// Niveles de zoom, como en los navegadores habituales.
+const ZOOM_STEPS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
 /// Se inyecta en cada página: atajos de teclado globales, aunque el foco esté en el contenido.
 /// Los comandos que necesitan al navegador se envían como navegación a `brisa://cmd/<nombre>`,
@@ -37,17 +44,30 @@ const SHORTCUTS_JS: &str = r#"(function () {
     else if (k === 'F5' || (m && k === 'r')) { e.preventDefault(); location.reload(); return; }
     else if (e.altKey && k === 'ArrowLeft') { e.preventDefault(); history.back(); return; }
     else if (e.altKey && k === 'ArrowRight') { e.preventDefault(); history.forward(); return; }
+    else if (m && (k === '+' || k === '=')) c = 'zoom-in';
+    else if (m && k === '-') c = 'zoom-out';
+    else if (m && k === '0') c = 'zoom-reset';
     if (c) { e.preventDefault(); e.stopPropagation(); location.href = 'brisa://cmd/' + c; }
   }, true);
+  var last = 0;
+  addEventListener('wheel', function (e) {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    var now = Date.now();
+    if (now - last < 120) return;
+    last = now;
+    location.href = 'brisa://cmd/' + (e.deltaY < 0 ? 'zoom-in' : 'zoom-out');
+  }, { passive: false, capture: true });
 })();"#;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 struct TabInfo {
     id: u32,
     title: String,
     url: String,
     loading: bool,
     suspended: bool,
+    zoom: f64,
 }
 
 struct Tab {
@@ -62,6 +82,9 @@ struct Browser {
     views: HashMap<u32, Webview>,
     active: Option<u32>,
     next_id: u32,
+    saver: bool,
+    /// Memoria real medida por el hilo de mantenimiento (solo Linux).
+    mem_mb: Option<f64>,
 }
 
 impl Browser {
@@ -72,10 +95,16 @@ impl Browser {
 
 type Shared = Mutex<Browser>;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Snapshot {
     tabs: Vec<TabInfo>,
     active: Option<u32>,
+    /// Zoom de la pestaña activa.
+    zoom: f64,
+    saver: bool,
+    mem_mb: Option<f64>,
+    live: usize,
+    suspended: usize,
 }
 
 // Regla de concurrencia: nunca se llama a un método de Webview con el Mutex tomado.
@@ -84,24 +113,82 @@ struct Snapshot {
 fn snapshot(app: &AppHandle) -> Snapshot {
     let b = app.state::<Shared>();
     let b = b.lock().unwrap();
+    let zoom = b
+        .active
+        .and_then(|id| b.tabs.iter().find(|t| t.info.id == id))
+        .map(|t| t.info.zoom)
+        .unwrap_or(1.0);
     Snapshot {
         tabs: b.tabs.iter().map(|t| t.info.clone()).collect(),
         active: b.active,
+        zoom,
+        saver: b.saver,
+        mem_mb: b.mem_mb,
+        live: b.views.len(),
+        suspended: b.tabs.len().saturating_sub(b.views.len()),
     }
 }
 
-/// Envía el estado a la UI. Usa eval en vez de eventos para no conceder permisos extra.
+/// Envía el estado a la barra: nativa en Linux, HTML en el resto.
 fn push_ui(app: &AppHandle) {
     let snap = snapshot(app);
+    #[cfg(target_os = "linux")]
+    {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || native_bar::update(&app2, &snap));
+    }
+    #[cfg(not(target_os = "linux"))]
     if let (Some(ui), Ok(json)) = (app.get_webview("ui"), serde_json::to_string(&snap)) {
+        // eval en vez de eventos: no hace falta conceder permisos extra a la barra.
         let _ = ui.eval(format!("window.brisaUpdate && window.brisaUpdate({json})"));
     }
 }
 
-fn ui_eval(app: &AppHandle, js: &str) {
+fn focus_address(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    let _ = app.run_on_main_thread(native_bar::focus_address);
+    #[cfg(not(target_os = "linux"))]
     if let Some(ui) = app.get_webview("ui") {
-        let _ = ui.eval(js);
+        let _ = ui.set_focus();
+        let _ = ui.eval("window.brisaFocusAddress && window.brisaFocusAddress()");
     }
+}
+
+fn next_zoom(current: f64, direction: i32) -> f64 {
+    match direction {
+        0 => 1.0,
+        d if d > 0 => ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|z| *z > current + 0.001)
+            .unwrap_or(ZOOM_STEPS[ZOOM_STEPS.len() - 1]),
+        _ => ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|z| *z < current - 0.001)
+            .unwrap_or(ZOOM_STEPS[0]),
+    }
+}
+
+fn change_zoom(app: &AppHandle, direction: i32) {
+    let (view, zoom) = {
+        let state = app.state::<Shared>();
+        let mut b = state.lock().unwrap();
+        let Some(id) = b.active else {
+            return;
+        };
+        let view = b.views.get(&id).cloned();
+        let Some(t) = b.tab_mut(id) else {
+            return;
+        };
+        t.info.zoom = next_zoom(t.info.zoom, direction);
+        (view, t.info.zoom)
+    };
+    if let Some(v) = view {
+        let _ = v.set_zoom(zoom);
+    }
+    push_ui(app);
 }
 
 fn content_bounds(app: &AppHandle) -> (LogicalPosition<f64>, LogicalSize<f64>) {
@@ -185,8 +272,40 @@ fn spawn_view(app: &AppHandle, id: u32, url: Url) -> tauri::Result<Webview> {
 
     let view = window.add_child(builder, pos, size)?;
     #[cfg(target_os = "linux")]
-    linux_layout::adopt(&view, None);
+    {
+        linux_layout::adopt(&view, None);
+        if app.state::<Shared>().lock().unwrap().saver {
+            linux_layout::set_low_memory(&view);
+        }
+    }
     Ok(view)
+}
+
+fn new_tab_info(id: u32, url: &Url, suspended: bool) -> TabInfo {
+    TabInfo {
+        id,
+        title: if suspended {
+            url.host_str().unwrap_or(url.as_str()).to_string()
+        } else {
+            "Nueva pestaña".into()
+        },
+        url: url.to_string(),
+        loading: !suspended,
+        suspended,
+        zoom: 1.0,
+    }
+}
+
+/// Añade una pestaña sin crear su webview: no consume memoria hasta que se abre.
+fn add_suspended_tab(app: &AppHandle, url: Url) {
+    let state = app.state::<Shared>();
+    let mut b = state.lock().unwrap();
+    b.next_id += 1;
+    let id = b.next_id;
+    b.tabs.push(Tab {
+        info: new_tab_info(id, &url, true),
+        last_active: Instant::now(),
+    });
 }
 
 fn open_tab(app: &AppHandle, url: Option<Url>) -> tauri::Result<()> {
@@ -197,13 +316,7 @@ fn open_tab(app: &AppHandle, url: Option<Url>) -> tauri::Result<()> {
         b.next_id += 1;
         let id = b.next_id;
         b.tabs.push(Tab {
-            info: TabInfo {
-                id,
-                title: "Nueva pestaña".into(),
-                url: url.to_string(),
-                loading: true,
-                suspended: false,
-            },
+            info: new_tab_info(id, &url, false),
             last_active: Instant::now(),
         });
         id
@@ -227,11 +340,18 @@ fn activate(app: &AppHandle, id: u32) -> tauri::Result<()> {
     if let Some(url) = revive {
         let url = Url::parse(&url).unwrap_or_else(|_| Url::parse(HOME_URL).unwrap());
         let view = spawn_view(app, id, url)?;
-        let state = app.state::<Shared>();
-        let mut b = state.lock().unwrap();
-        b.views.insert(id, view);
-        if let Some(t) = b.tab_mut(id) {
-            t.info.suspended = false;
+        let zoom = {
+            let state = app.state::<Shared>();
+            let mut b = state.lock().unwrap();
+            b.views.insert(id, view.clone());
+            b.tab_mut(id).map(|t| {
+                t.info.suspended = false;
+                t.info.loading = true;
+                t.info.zoom
+            })
+        };
+        if let Some(z) = zoom.filter(|z| (*z - 1.0).abs() > 0.001) {
+            let _ = view.set_zoom(z);
         }
     }
 
@@ -326,7 +446,7 @@ fn run_command(app: &AppHandle, cmd: &str) {
     match cmd {
         "new-tab" => {
             let _ = open_tab(app, None);
-            ui_eval(app, "window.brisaFocusAddress && window.brisaFocusAddress()");
+            focus_address(app);
         }
         "close-tab" => {
             let active = app.state::<Shared>().lock().unwrap().active;
@@ -334,11 +454,13 @@ fn run_command(app: &AppHandle, cmd: &str) {
                 let _ = close_tab(app, id);
             }
         }
-        "focus-address" => {
-            if let Some(ui) = app.get_webview("ui") {
-                let _ = ui.set_focus();
-            }
-            ui_eval(app, "window.brisaFocusAddress && window.brisaFocusAddress()");
+        "focus-address" => focus_address(app),
+        "zoom-in" => change_zoom(app, 1),
+        "zoom-out" => change_zoom(app, -1),
+        "zoom-reset" => change_zoom(app, 0),
+        "toggle-saver" => {
+            let on = app.state::<Shared>().lock().unwrap().saver;
+            set_saver(app, !on);
         }
         "next-tab" => cycle_tab(app, 1),
         "prev-tab" => cycle_tab(app, -1),
@@ -361,6 +483,104 @@ fn run_command(app: &AppHandle, cmd: &str) {
         "stop" => eval_active(app, "window.stop()"),
         _ => {}
     }
+}
+
+/// Activa o desactiva el modo ahorro y lo guarda.
+/// En Linux hace falta reiniciar: WebKitGTK solo lee la composición por GPU al arrancar.
+fn set_saver(app: &AppHandle, enable: bool) {
+    let mut s = settings::load();
+    s.saver = enable;
+    let _ = settings::save(&s);
+    if cfg!(target_os = "linux") {
+        restart_keeping_tabs(app, enable);
+    } else {
+        app.state::<Shared>().lock().unwrap().saver = enable;
+        push_ui(app);
+    }
+}
+
+/// Reinicia Brisa con las mismas pestañas. Solo la activa se carga; el resto vuelve suspendida.
+fn restart_keeping_tabs(app: &AppHandle, saver: bool) {
+    let (urls, active) = {
+        let state = app.state::<Shared>();
+        let b = state.lock().unwrap();
+        let urls: Vec<String> = b.tabs.iter().map(|t| t.info.url.clone()).collect();
+        let active = b.tabs.iter().position(|t| Some(t.info.id) == b.active).unwrap_or(0);
+        (urls, active)
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(format!("--active={active}")).args(urls);
+    if saver {
+        cmd.env("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    } else {
+        cmd.env_remove("WEBKIT_DISABLE_COMPOSITING_MODE");
+    }
+    if cmd.spawn().is_ok() {
+        app.exit(0);
+    }
+}
+
+/// Lo que escribe el usuario en la barra de direcciones: navega en la pestaña activa.
+fn navigate_input(app: &AppHandle, input: &str) {
+    let url = resolve_input(input);
+    match active_view(app) {
+        Some(v) => {
+            {
+                let state = app.state::<Shared>();
+                let mut b = state.lock().unwrap();
+                let id = b.active;
+                if let Some(t) = id.and_then(|id| b.tab_mut(id)) {
+                    t.info.url = url.to_string();
+                }
+            }
+            let _ = v.navigate(url);
+            let _ = v.set_focus();
+        }
+        None => {
+            let _ = open_tab(app, Some(url));
+        }
+    }
+}
+
+/// Pestañas de la línea de órdenes: URLs y, opcionalmente, `--active=N` (tras un reinicio).
+fn startup_tabs(app: &AppHandle) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let active: usize = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--active="))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let urls: Vec<Url> = args
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(|a| resolve_input(a))
+        .collect();
+    if urls.is_empty() {
+        let _ = open_tab(app, None);
+        return;
+    }
+    let active = active.min(urls.len() - 1);
+    for (i, url) in urls.into_iter().enumerate() {
+        if i == active {
+            let _ = open_tab(app, Some(url));
+        } else {
+            add_suspended_tab(app, url);
+        }
+    }
+    // open_tab añade la activa al final; se devuelve a su sitio.
+    {
+        let state = app.state::<Shared>();
+        let mut b = state.lock().unwrap();
+        if let Some(pos) = b.tabs.iter().position(|t| Some(t.info.id) == b.active) {
+            let tab = b.tabs.remove(pos);
+            let at = active.min(b.tabs.len());
+            b.tabs.insert(at, tab);
+        }
+    }
+    push_ui(app);
 }
 
 fn eval_active(app: &AppHandle, js: &str) {
@@ -409,16 +629,27 @@ fn relayout(app: &AppHandle) {
 /// - Suspende pestañas inactivas (destruye su webview y libera la memoria del motor).
 /// - Sincroniza la URL de la pestaña activa, que en las SPA cambia sin recargar la página.
 fn maintenance_loop(app: AppHandle) {
-    let suspend_after = Duration::from_secs(
-        std::env::var("BRISA_SUSPEND_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_SUSPEND_SECS),
-    );
+    let env_suspend: Option<u64> = std::env::var("BRISA_SUSPEND_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let mut ticks: u64 = 0;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         ticks += 1;
+
+        if ticks % 3 == 1 {
+            let mem = rss_mb();
+            let state = app.state::<Shared>();
+            let changed = {
+                let mut b = state.lock().unwrap();
+                let changed = b.mem_mb.map(f64::round) != mem.map(f64::round);
+                b.mem_mb = mem;
+                changed
+            };
+            if changed {
+                push_ui(&app);
+            }
+        }
 
         if let Some(v) = active_view(&app) {
             if let Ok(url) = v.url() {
@@ -472,6 +703,12 @@ fn maintenance_loop(app: AppHandle) {
         if ticks % 15 != 0 {
             continue;
         }
+        let saver = app.state::<Shared>().lock().unwrap().saver;
+        let suspend_after = Duration::from_secs(env_suspend.unwrap_or(if saver {
+            SAVER_SUSPEND_SECS
+        } else {
+            DEFAULT_SUSPEND_SECS
+        }));
         let victims: Vec<(u32, Webview)> = {
             let state = app.state::<Shared>();
             let b = state.lock().unwrap();
@@ -527,38 +764,13 @@ async fn remove_tab(app: AppHandle, id: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn navigate(app: AppHandle, input: String) -> Result<(), String> {
-    let url = resolve_input(&input);
-    match active_view(&app) {
-        Some(v) => {
-            {
-                let state = app.state::<Shared>();
-                let mut b = state.lock().unwrap();
-                let id = b.active;
-                if let Some(t) = id.and_then(|id| b.tab_mut(id)) {
-                    t.info.url = url.to_string();
-                }
-            }
-            v.navigate(url).map_err(|e| e.to_string())?;
-            let _ = v.set_focus();
-            Ok(())
-        }
-        None => open_tab(&app, Some(url)).map_err(|e| e.to_string()),
-    }
+async fn navigate(app: AppHandle, input: String) {
+    navigate_input(&app, &input);
 }
 
 #[tauri::command]
 async fn command(app: AppHandle, name: String) {
     run_command(&app, &name);
-}
-
-#[tauri::command]
-async fn memory_usage(state: State<'_, Shared>) -> Result<serde_json::Value, String> {
-    let (live, suspended) = {
-        let b = state.lock().unwrap();
-        (b.views.len(), b.tabs.len() - b.views.len())
-    };
-    Ok(serde_json::json!({ "live": live, "suspended": suspended, "rss_mb": rss_mb() }))
 }
 
 /// Memoria real del navegador (PSS: reparte las páginas compartidas entre procesos,
@@ -609,21 +821,31 @@ fn rss_mb() -> Option<f64> {
 
 #[cfg(not(target_os = "linux"))]
 fn rss_mb() -> Option<f64> {
-    // En macOS los procesos de WebKit no son hijos directos; se medirá en la fase 2.
+    // En macOS los procesos de WebKit no son hijos directos de Brisa: falta otra forma de medir.
     None
 }
 
 fn main() {
+    let settings = settings::load();
+    // WebKitGTK solo lee esta variable al arrancar: por eso el modo ahorro reinicia.
+    #[cfg(target_os = "linux")]
+    if settings.saver {
+        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    }
+    let browser = Browser {
+        saver: settings.saver,
+        ..Default::default()
+    };
+
     tauri::Builder::default()
-        .manage(Shared::default())
+        .manage(Mutex::new(browser))
         .invoke_handler(tauri::generate_handler![
             ui_ready,
             new_tab,
             select_tab,
             remove_tab,
             navigate,
-            command,
-            memory_usage
+            command
         ])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
@@ -632,32 +854,32 @@ fn main() {
                 .min_inner_size(480.0, 320.0)
                 .build()?;
             fit_to_monitor(&window);
-            let width = window
-                .inner_size()?
-                .to_logical::<f64>(window.scale_factor()?)
-                .width;
-            let _ui = window.add_child(
-                WebviewBuilder::new("ui", WebviewUrl::App("index.html".into())),
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(width, CHROME_HEIGHT),
-            )?;
+
+            // Linux: barra nativa GTK. Ahorra el proceso de WebKit que necesitaba la barra HTML.
             #[cfg(target_os = "linux")]
-            linux_layout::adopt(&_ui, Some(CHROME_HEIGHT as i32));
+            native_bar::install(&window, app.handle())?;
 
             #[cfg(not(target_os = "linux"))]
-            let handle = app.handle().clone();
-            #[cfg(not(target_os = "linux"))]
-            window.on_window_event(move |e| {
-                if matches!(e, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
-                    relayout(&handle);
-                }
-            });
+            {
+                let width = window
+                    .inner_size()?
+                    .to_logical::<f64>(window.scale_factor()?)
+                    .width;
+                window.add_child(
+                    WebviewBuilder::new("ui", WebviewUrl::App("index.html".into())),
+                    LogicalPosition::new(0.0, 0.0),
+                    LogicalSize::new(width, CHROME_HEIGHT),
+                )?;
+                let handle = app.handle().clone();
+                window.on_window_event(move |e| {
+                    if matches!(e, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                        relayout(&handle);
+                    }
+                });
+            }
 
             let handle = app.handle().clone();
-            let initial = std::env::args().nth(1).map(|a| resolve_input(&a));
-            std::thread::spawn(move || {
-                let _ = open_tab(&handle, initial);
-            });
+            std::thread::spawn(move || startup_tabs(&handle));
 
             let handle = app.handle().clone();
             std::thread::spawn(move || maintenance_loop(handle));
@@ -669,7 +891,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_input;
+    use super::{next_zoom, resolve_input};
+
+    #[test]
+    fn zoom_por_niveles() {
+        assert_eq!(next_zoom(1.0, 1), 1.1);
+        assert_eq!(next_zoom(1.0, -1), 0.9);
+        assert_eq!(next_zoom(1.25, 0), 1.0);
+        assert_eq!(next_zoom(3.0, 1), 3.0);
+        assert_eq!(next_zoom(0.5, -1), 0.5);
+        assert_eq!(next_zoom(1.05, 1), 1.1);
+    }
 
     #[test]
     fn resuelve_direcciones_y_busquedas() {

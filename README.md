@@ -8,13 +8,18 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
 | macOS 10.15+ | WKWebView | Web Inspector de Safari |
 | Windows 10/11 | WebView2 | DevTools de Edge |
 
-## Qué hace (fase 1)
+## Qué hace
 
 - Pestañas, barra de direcciones (dirección o búsqueda en DuckDuckGo), atrás, adelante y recargar.
 - **F12** o **Ctrl/Cmd+Shift+I** abren y cierran el inspector de la pestaña activa.
 - **Suspensión de pestañas:** una pestaña inactiva durante 5 minutos libera su proceso del motor y se recarga al volver a ella. Se ajusta con `BRISA_SUSPEND_SECS`.
 - `target="_blank"` y `window.open` abren una pestaña nueva, no una ventana.
 - Contador de memoria real (PSS) en la barra, junto a las pestañas vivas y las suspendidas. De momento solo en Linux.
+- **Barra nativa en Linux** (GTK): ahorra el proceso de WebKit que necesitaba la barra HTML. macOS y Windows mantienen la barra HTML, con las mismas funciones.
+- **Zoom por pestaña**, por niveles (50 %–300 %), con botones, con el teclado y con Ctrl + rueda. Se conserva cuando la pestaña se suspende y se reabre.
+- **Modo ahorro** (botón «Ahorro»), que se recuerda entre sesiones:
+  - En todas las plataformas, las pestañas inactivas se suspenden al minuto en lugar de a los 5 minutos.
+  - En Linux, además, desactiva la composición por GPU y reduce al mínimo la caché del motor. WebKitGTK solo lee esos ajustes al arrancar, así que Brisa se reinicia: conserva las pestañas y carga solo la activa.
 
 ### Atajos
 
@@ -26,6 +31,7 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
 | Recargar | Ctrl+R o F5 |
 | Atrás / adelante | Alt+← / Alt+→ |
 | Inspector | F12 |
+| Acercar / alejar / restablecer zoom | Ctrl++ / Ctrl+− / Ctrl+0, o Ctrl + rueda |
 
 En macOS, Cmd sustituye a Ctrl.
 
@@ -49,28 +55,34 @@ Paquetes instalables (`.deb`, `.rpm`, `.AppImage`, `.dmg`): `cargo install tauri
 
 ```
 Ventana
- ├─ webview "ui"       → ui/index.html (pestañas y barra; el único con acceso IPC)
+ ├─ barra              → Linux: nativa GTK (src-tauri/src/native_bar.rs)
+ │                       macOS/Windows: webview "ui" con ui/index.html (la única con acceso IPC)
  └─ webview "tab-N"    → una por pestaña viva; las suspendidas no tienen webview
-Núcleo Rust (src-tauri/src/main.rs): estado de pestañas, suspensión, atajos y medición de memoria
+Núcleo Rust (src-tauri/src/main.rs): estado de pestañas, suspensión, zoom, atajos y medición de memoria
+Ajustes (src-tauri/src/settings.rs): ~/.config/brisa/settings.json en Linux
 ```
 
 **Seguridad:** las páginas web no tienen acceso IPC. Los atajos de teclado dentro de una página navegan a `brisa://cmd/<acción>`, una URL que el núcleo intercepta y cancela. Una web podría disparar esas acciones (abrir o cerrar pestañas, abrir el inspector), pero nada más.
 
 ## Mediciones (Linux, release, entorno sin GPU)
 
-| | Resultado |
-|---|---|
-| Binario | 4.6 MB |
-| Memoria con 1 pestaña sencilla | ~410–435 MB PSS |
-| La misma, con `WEBKIT_DISABLE_COMPOSITING_MODE=1` | ~230 MB PSS |
-| Ahorro por cada pestaña suspendida | ~110 MB |
+Memoria real (PSS) con 1 pestaña sencilla, medida dos veces en cada caso:
 
-Estas cifras salen de una pantalla virtual con renderizado por software, que infla la memoria del motor. Falta medir en hardware real y compararlo con Firefox y Chrome (fase 2).
+| | Memoria | Procesos |
+|---|---|---|
+| Fase 1 (barra HTML) | 411 MB | 4 |
+| Fase 1 con `WEBKIT_DISABLE_COMPOSITING_MODE=1` | 223 MB | 4 |
+| **Fase 2: barra nativa** | **304 MB (−26 %)** | 3 |
+| **Fase 2: barra nativa + modo ahorro** | **205 MB (−50 %)** | 3 |
+
+Otras cifras: el binario ocupa 4.6 MB, el `.dmg` universal de macOS 3 MB, y cada pestaña suspendida libera unos 110 MB.
+
+Estas cifras salen de una pantalla virtual con renderizado por software, que infla la memoria del motor. Falta medir en hardware real y compararlo con Firefox y Chrome.
 
 ## Hoja de ruta
 
 1. ~~Ventana, pestañas, navegación, inspector y suspensión~~
-2. Medición en hardware real, modo ahorro (sin composición por GPU) y barra nativa GTK/AppKit si la webview de la UI resulta cara
+2. ~~Barra nativa GTK, modo ahorro y zoom~~. Pendiente: medición en hardware real y barra nativa AppKit en macOS
 3. Bloqueo de anuncios y trackers (formato de reglas de WebKit, compartido entre Linux y macOS)
 4. Historial, favoritos, descargas y restauración de sesión
 

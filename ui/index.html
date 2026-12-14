@@ -38,6 +38,9 @@
     background: var(--field); color: var(--fg); font: inherit; outline: none; user-select: text; }
   #address:focus { border-color: var(--accent); }
   #mem { color: var(--muted); font-variant-numeric: tabular-nums; padding: 0 6px; white-space: nowrap; }
+  #zoom { width: auto; padding: 0 6px; font-variant-numeric: tabular-nums; }
+  #saver { width: auto; padding: 0 8px; }
+  #saver[aria-pressed="true"] { background: var(--tab); color: var(--accent); }
   svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2;
     stroke-linecap: round; stroke-linejoin: round; }
 </style>
@@ -56,6 +59,13 @@
     <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></svg></button>
   <input id="address" type="text" spellcheck="false" autocomplete="off"
          aria-label="Dirección o búsqueda" placeholder="Busca o escribe una dirección">
+  <button data-cmd="zoom-out" title="Alejar (Cmd −)" aria-label="Alejar">
+    <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+  <button id="zoom" data-cmd="zoom-reset" title="Restablecer zoom (Cmd 0)" aria-label="Restablecer zoom">100 %</button>
+  <button data-cmd="zoom-in" title="Acercar (Cmd +)" aria-label="Acercar">
+    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+  <button id="saver" data-cmd="toggle-saver" aria-pressed="false"
+          title="Modo ahorro: las pestañas inactivas se suspenden al minuto">Ahorro</button>
   <span id="mem" title="Memoria total del navegador · pestañas activas / suspendidas"></span>
   <button data-cmd="devtools" title="Herramientas de desarrollo (F12)" aria-label="Herramientas de desarrollo">
     <svg viewBox="0 0 24 24"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg></button>
@@ -90,6 +100,10 @@
     const cur = state.tabs.find(t => t.id === state.active);
     if (cur && !editing) $address.value = cur.url.startsWith('https://duckduckgo.com/') && !cur.url.includes('?') ? '' : cur.url;
     document.title = cur ? cur.title + ' — Brisa' : 'Brisa';
+    document.getElementById('zoom').textContent = Math.round((state.zoom || 1) * 100) + ' %';
+    document.getElementById('saver').setAttribute('aria-pressed', String(!!state.saver));
+    const rss = state.mem_mb != null ? Math.round(state.mem_mb) + ' MB · ' : '';
+    $mem.textContent = rss + (state.live ?? 0) + '/' + (state.suspended ?? 0);
   }
 
   window.brisaUpdate = s => { state = s; render(); };
@@ -107,7 +121,7 @@
 
   addEventListener('keydown', e => {
     const m = e.ctrlKey || e.metaKey, k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    const map = { t: 'new-tab', w: 'close-tab', r: 'reload' };
+    const map = { t: 'new-tab', w: 'close-tab', r: 'reload', '+': 'zoom-in', '=': 'zoom-in', '-': 'zoom-out', '0': 'zoom-reset' };
     let c = null;
     if (k === 'F12' || (m && e.shiftKey && k === 'i')) c = 'devtools';
     else if (m && k === 'l') { e.preventDefault(); window.brisaFocusAddress(); return; }
@@ -117,15 +131,6 @@
     if (c) { e.preventDefault(); invoke('command', { name: c }); }
   });
 
-  async function refreshMemory() {
-    try {
-      const m = await invoke('memory_usage');
-      const rss = m.rss_mb != null ? Math.round(m.rss_mb) + ' MB · ' : '';
-      $mem.textContent = rss + m.live + '/' + m.suspended;
-    } catch (_) {}
-  }
-  setInterval(refreshMemory, 3000);
-  refreshMemory();
   invoke('ui_ready');
 </script>
 </body>

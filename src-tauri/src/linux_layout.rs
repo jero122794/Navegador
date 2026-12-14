@@ -60,3 +60,28 @@ fn find_or_create_layout(vbox: &gtk::Box, fixed: &gtk::Fixed) -> gtk::Box {
     layout.show();
     layout
 }
+
+/// Coloca la barra nativa encima de las webviews, en la misma caja de disposición.
+pub fn install_top(vbox: &gtk::Box, widget: &impl gtk::prelude::IsA<gtk::Widget>) {
+    let Some(fixed) = vbox
+        .children()
+        .into_iter()
+        .find_map(|c| c.downcast::<gtk::Fixed>().ok())
+    else {
+        return;
+    };
+    let layout = find_or_create_layout(vbox, &fixed);
+    layout.pack_start(widget, false, true, 0);
+    layout.reorder_child(widget, 0);
+    widget.show_all();
+}
+
+/// Modo ahorro: caché mínima en el motor (sin caché de páginas en memoria).
+pub fn set_low_memory(webview: &Webview) {
+    let _ = webview.with_webview(|pw| {
+        use webkit2gtk::{CacheModel, WebContextExt, WebViewExt};
+        if let Some(ctx) = pw.inner().context() {
+            ctx.set_cache_model(CacheModel::DocumentViewer);
+        }
+    });
+}
