@@ -31,6 +31,13 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
 
     Si editas los archivos a mano, los cambios se aplican al reiniciar Brisa.
 
+- **Sesión:** al reabrir Brisa vuelven tus pestañas, con su título y zoom. Solo se carga la activa; las demás vuelven suspendidas. Se guarda cada 5 segundos, así que también sobrevive a un cierre inesperado.
+- **Historial y autocompletado:** al escribir en la barra de direcciones se sugieren favoritos y páginas visitadas, ordenados por frecuencia y antigüedad de las visitas. Coincide con el título o con la URL.
+- **Favoritos:** estrella en la barra (Ctrl+D) y menú con la lista.
+- **Descargas:** van a tu carpeta de Descargas, sin sobrescribir archivos (`informe (1).zip`), y al terminar aparece un aviso con «Abrir carpeta».
+
+Los datos se guardan en `~/.config/brisa/` en archivos de texto: `sesion.json`, `historial.jsonl` y `favoritos.json`. Las funciones de sesión e historial son comunes a todas las plataformas; el autocompletado, la estrella, el menú de favoritos y el aviso de descargas, de momento, solo están en la barra nativa de Linux.
+
 ### Atajos
 
 | Acción | Atajo |
@@ -41,6 +48,7 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
 | Recargar | Ctrl+R o F5 |
 | Atrás / adelante | Alt+← / Alt+→ |
 | Inspector | F12 |
+| Añadir o quitar de favoritos | Ctrl+D |
 | Acercar / alejar / restablecer zoom | Ctrl++ / Ctrl+− / Ctrl+0, o Ctrl + rueda |
 
 En macOS, Cmd sustituye a Ctrl.
@@ -110,7 +118,7 @@ Estas cifras salen de una pantalla virtual con renderizado por software, que inf
 1. ~~Ventana, pestañas, navegación, inspector y suspensión~~
 2. ~~Barra nativa GTK, modo ahorro y zoom~~. Pendiente: medición en hardware real y barra nativa AppKit en macOS
 3. ~~Bloqueo de anuncios y rastreadores en Linux~~. Excepción por web desde la barra. Pendiente: macOS (WKContentRuleList, con las mismas reglas)
-4. Historial, favoritos, descargas y restauración de sesión
+4. ~~Historial, favoritos, descargas y restauración de sesión~~. Pendiente: esas funciones en la barra HTML de macOS, y borrar el historial desde la interfaz
 
 ## Limitaciones conocidas
 

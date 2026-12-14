@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod blocker;
+mod downloads;
 #[cfg(target_os = "linux")]
 mod linux_blocker;
 #[cfg(target_os = "linux")]
@@ -10,6 +11,7 @@ mod linux_layout;
 #[cfg(target_os = "linux")]
 mod native_bar;
 mod settings;
+mod store;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -89,6 +91,8 @@ struct Browser {
     blocker: bool,
     /// Webs donde no se bloquea (bloqueo-excepciones.txt).
     exceptions: Vec<String>,
+    /// Las pestañas iniciales ya están abiertas: a partir de aquí se guarda la sesión.
+    started: bool,
     /// Memoria real medida por el hilo de mantenimiento (solo Linux).
     mem_mb: Option<f64>,
 }
@@ -100,6 +104,7 @@ impl Browser {
 }
 
 type Shared = Mutex<Browser>;
+type StoreState = Mutex<store::Store>;
 
 #[derive(Clone, Serialize)]
 struct Snapshot {
@@ -113,6 +118,8 @@ struct Snapshot {
     site: Option<String>,
     /// La web activa está en las excepciones del bloqueo.
     site_allowed: bool,
+    /// La página activa está en favoritos.
+    bookmarked: bool,
     mem_mb: Option<f64>,
     live: usize,
     suspended: usize,
@@ -122,6 +129,15 @@ struct Snapshot {
 // Esos métodos pasan por el hilo principal y sus callbacks también toman el Mutex.
 
 fn snapshot(app: &AppHandle) -> Snapshot {
+    let mut snap = browser_snapshot(app);
+    // El almacén se consulta con el estado del navegador ya liberado: nunca dos Mutex a la vez.
+    if let Some(url) = snap.tabs.iter().find(|t| Some(t.id) == snap.active).map(|t| t.url.clone()) {
+        snap.bookmarked = app.state::<StoreState>().lock().unwrap().is_bookmarked(&url);
+    }
+    snap
+}
+
+fn browser_snapshot(app: &AppHandle) -> Snapshot {
     let b = app.state::<Shared>();
     let b = b.lock().unwrap();
     let current = b.active.and_then(|id| b.tabs.iter().find(|t| t.info.id == id));
@@ -138,6 +154,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         blocker: b.blocker,
         site,
         site_allowed,
+        bookmarked: false,
         mem_mb: b.mem_mb,
         live: b.views.len(),
         suspended: b.tabs.len().saturating_sub(b.views.len()),
@@ -249,7 +266,7 @@ fn urlencode(s: &str) -> String {
 fn spawn_view(app: &AppHandle, id: u32, url: Url) -> tauri::Result<Webview> {
     let window = app.get_window("main").expect("ventana principal");
     let (pos, size) = content_bounds(app);
-    let (a1, a2, a3, a4) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let (a1, a2, a3, a4, a5) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
 
     let builder = WebviewBuilder::new(format!("tab-{id}"), WebviewUrl::External(url))
         .initialization_script(SHORTCUTS_JS)
@@ -264,17 +281,33 @@ fn spawn_view(app: &AppHandle, id: u32, url: Url) -> tauri::Result<Webview> {
             true
         })
         .on_document_title_changed(move |_, title| {
-            if let Some(t) = a2.state::<Shared>().lock().unwrap().tab_mut(id) {
-                t.info.title = title;
+            let url = a2.state::<Shared>().lock().unwrap().tab_mut(id).map(|t| {
+                t.info.title = title.clone();
+                t.info.url.clone()
+            });
+            if let Some(url) = url {
+                a2.state::<StoreState>().lock().unwrap().record_title(&url, &title);
             }
             push_ui(&a2);
         })
         .on_page_load(move |_, payload| {
-            if let Some(t) = a3.state::<Shared>().lock().unwrap().tab_mut(id) {
-                t.info.url = payload.url().to_string();
-                t.info.loading = matches!(payload.event(), PageLoadEvent::Started);
+            let finished = matches!(payload.event(), PageLoadEvent::Finished);
+            let url = payload.url().to_string();
+            let title = a3.state::<Shared>().lock().unwrap().tab_mut(id).map(|t| {
+                t.info.url = url.clone();
+                t.info.loading = !finished;
+                t.info.title.clone()
+            });
+            // La visita se registra sin título: en este momento la pestaña aún puede tener el de la
+            // página anterior o el provisional. El título real llega con su propio evento.
+            if finished && title.is_some() {
+                a3.state::<StoreState>().lock().unwrap().record_visit(&url, "");
             }
             push_ui(&a3);
+        })
+        .on_download(move |_, event| {
+            downloads::handle(&a5, event);
+            true
         })
         .on_new_window(move |u, _| {
             // target=_blank y window.open se abren como pestaña, no como ventana nueva.
@@ -289,6 +322,7 @@ fn spawn_view(app: &AppHandle, id: u32, url: Url) -> tauri::Result<Webview> {
     #[cfg(target_os = "linux")]
     {
         linux_layout::adopt(&view, None);
+        downloads::enable(&view);
         let (saver, blocker) = {
             let b = app.state::<Shared>();
             let b = b.lock().unwrap();
@@ -318,15 +352,112 @@ fn new_tab_info(id: u32, url: &Url, suspended: bool) -> TabInfo {
 }
 
 /// Añade una pestaña sin crear su webview: no consume memoria hasta que se abre.
-fn add_suspended_tab(app: &AppHandle, url: Url) {
+fn add_suspended_tab(app: &AppHandle, url: Url, title: Option<String>, zoom: f64) {
     let state = app.state::<Shared>();
     let mut b = state.lock().unwrap();
     b.next_id += 1;
     let id = b.next_id;
+    let mut info = new_tab_info(id, &url, true);
+    if let Some(t) = title.filter(|t| !t.is_empty()) {
+        info.title = t;
+    }
+    info.zoom = zoom;
     b.tabs.push(Tab {
-        info: new_tab_info(id, &url, true),
+        info,
         last_active: Instant::now(),
     });
+}
+
+/// La sesión actual: pestañas con título y zoom, y cuál está activa.
+fn current_session(app: &AppHandle) -> store::Session {
+    let state = app.state::<Shared>();
+    let b = state.lock().unwrap();
+    store::Session {
+        tabs: b
+            .tabs
+            .iter()
+            .map(|t| store::SessionTab {
+                url: t.info.url.clone(),
+                title: t.info.title.clone(),
+                zoom: t.info.zoom,
+            })
+            .collect(),
+        active: b.tabs.iter().position(|t| Some(t.info.id) == b.active).unwrap_or(0),
+    }
+}
+
+fn save_session(app: &AppHandle) {
+    if !app.state::<Shared>().lock().unwrap().started {
+        return;
+    }
+    let session = current_session(app);
+    if !session.tabs.is_empty() {
+        app.state::<StoreState>().lock().unwrap().save_session(session);
+    }
+}
+
+/// Reabre la sesión anterior: solo la pestaña activa se carga, el resto queda suspendido.
+fn restore_session(app: &AppHandle, session: store::Session) {
+    let active = session.active.min(session.tabs.len() - 1);
+    for (i, t) in session.tabs.into_iter().enumerate() {
+        let Ok(url) = Url::parse(&t.url) else {
+            continue;
+        };
+        if i == active {
+            let _ = open_tab(app, Some(url));
+            if (t.zoom - 1.0).abs() > 0.001 {
+                let view = {
+                    let state = app.state::<Shared>();
+                    let mut b = state.lock().unwrap();
+                    let id = b.active;
+                    if let Some(tab) = id.and_then(|id| b.tab_mut(id)) {
+                        tab.info.zoom = t.zoom;
+                    }
+                    id.and_then(|id| b.views.get(&id).cloned())
+                };
+                if let Some(v) = view {
+                    let _ = v.set_zoom(t.zoom);
+                }
+            }
+        } else {
+            add_suspended_tab(app, url, Some(t.title), t.zoom);
+        }
+    }
+    move_active_to(app, active);
+    push_ui(app);
+}
+
+/// open_tab añade la pestaña activa al final; esto la devuelve a su posición.
+fn move_active_to(app: &AppHandle, at: usize) {
+    let state = app.state::<Shared>();
+    let mut b = state.lock().unwrap();
+    if let Some(pos) = b.tabs.iter().position(|t| Some(t.info.id) == b.active) {
+        let tab = b.tabs.remove(pos);
+        let at = at.min(b.tabs.len());
+        b.tabs.insert(at, tab);
+    }
+}
+
+fn toggle_bookmark(app: &AppHandle) {
+    let current = {
+        let state = app.state::<Shared>();
+        let b = state.lock().unwrap();
+        b.active
+            .and_then(|id| b.tabs.iter().find(|t| t.info.id == id))
+            .map(|t| (t.info.url.clone(), t.info.title.clone()))
+    };
+    if let Some((url, title)) = current.filter(|(u, _)| store::recordable(u)) {
+        app.state::<StoreState>().lock().unwrap().toggle_bookmark(&url, &title);
+        push_ui(app);
+    }
+}
+
+fn bookmarks(app: &AppHandle) -> Vec<store::Bookmark> {
+    app.state::<StoreState>().lock().unwrap().bookmarks()
+}
+
+fn suggestions(app: &AppHandle, limit: usize) -> Vec<(String, String)> {
+    app.state::<StoreState>().lock().unwrap().suggestions(limit)
 }
 
 fn open_tab(app: &AppHandle, url: Option<Url>) -> tauri::Result<()> {
@@ -480,6 +611,7 @@ fn run_command(app: &AppHandle, cmd: &str) {
         "zoom-out" => change_zoom(app, -1),
         "zoom-reset" => change_zoom(app, 0),
         "toggle-site-exception" => toggle_site_exception(app),
+        "toggle-bookmark" => toggle_bookmark(app),
         "toggle-blocker" => {
             let on = app.state::<Shared>().lock().unwrap().blocker;
             set_blocker(app, !on);
@@ -642,7 +774,12 @@ fn startup_tabs(app: &AppHandle) {
         .map(|a| resolve_input(a))
         .collect();
     if urls.is_empty() {
-        let _ = open_tab(app, None);
+        match store::Store::read_session() {
+            Some(session) => restore_session(app, session),
+            None => {
+                let _ = open_tab(app, None);
+            }
+        }
         return;
     }
     let active = active.min(urls.len() - 1);
@@ -660,19 +797,10 @@ fn startup_tabs(app: &AppHandle) {
         if i == active {
             let _ = open_tab(app, Some(url));
         } else {
-            add_suspended_tab(app, url);
+            add_suspended_tab(app, url, None, 1.0);
         }
     }
-    // open_tab añade la activa al final; se devuelve a su sitio.
-    {
-        let state = app.state::<Shared>();
-        let mut b = state.lock().unwrap();
-        if let Some(pos) = b.tabs.iter().position(|t| Some(t.info.id) == b.active) {
-            let tab = b.tabs.remove(pos);
-            let at = active.min(b.tabs.len());
-            b.tabs.insert(at, tab);
-        }
-    }
+    move_active_to(app, active);
     push_ui(app);
 }
 
@@ -730,6 +858,10 @@ fn maintenance_loop(app: AppHandle) {
         std::thread::sleep(Duration::from_secs(1));
         ticks += 1;
 
+        if ticks % 5 == 0 {
+            save_session(&app);
+        }
+
         if ticks % 3 == 1 {
             let mem = rss_mb();
             let state = app.state::<Shared>();
@@ -769,7 +901,7 @@ fn maintenance_loop(app: AppHandle) {
                 let Ok((title, ready)) = serde_json::from_str::<(String, String)>(&json) else {
                     return;
                 };
-                let changed = {
+                let (changed, new_title) = {
                     let state = app2.state::<Shared>();
                     let mut b = state.lock().unwrap();
                     let id = b.active;
@@ -778,15 +910,18 @@ fn maintenance_loop(app: AppHandle) {
                             let loading = ready != "complete";
                             let new_title = !title.is_empty() && t.info.title != title;
                             if new_title {
-                                t.info.title = title;
+                                t.info.title = title.clone();
                             }
                             let new_loading = t.info.loading != loading;
                             t.info.loading = loading;
-                            new_title || new_loading
+                            (new_title || new_loading, new_title.then(|| t.info.url.clone()))
                         }
-                        None => false,
+                        None => (false, None),
                     }
                 };
+                if let Some(url) = new_title {
+                    app2.state::<StoreState>().lock().unwrap().record_title(&url, &title);
+                }
                 if changed {
                     push_ui(&app2);
                 }
@@ -934,6 +1069,7 @@ fn main() {
 
     tauri::Builder::default()
         .manage(Mutex::new(browser))
+        .manage(Mutex::new(store::Store::load()))
         .invoke_handler(tauri::generate_handler![
             ui_ready,
             new_tab,
@@ -978,7 +1114,17 @@ fn main() {
             }
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || startup_tabs(&handle));
+            window.on_window_event(move |e| {
+                if matches!(e, tauri::WindowEvent::CloseRequested { .. }) {
+                    save_session(&handle);
+                }
+            });
+
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                startup_tabs(&handle);
+                handle.state::<Shared>().lock().unwrap().started = true;
+            });
 
             let handle = app.handle().clone();
             std::thread::spawn(move || maintenance_loop(handle));

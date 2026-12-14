@@ -40,6 +40,10 @@ struct Bar {
     window: gtk::ApplicationWindow,
     last_tabs: Vec<TabInfo>,
     last_active: Option<u32>,
+    star: gtk::Button,
+    downloads: gtk::InfoBar,
+    download_text: gtk::Label,
+    download_dir: std::path::PathBuf,
 }
 
 thread_local! {
@@ -125,7 +129,16 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
         }
         Propagation::Proceed
     });
+    install_completion(app, &address);
     nav.pack_start(&address, true, true, 4);
+
+    let star = icon_button("non-starred-symbolic", "Añadir a favoritos (Ctrl+D)");
+    {
+        let app = app.clone();
+        star.connect_clicked(move |_| spawn(&app, |a| crate::run_command(a, "toggle-bookmark")));
+    }
+    nav.pack_start(&star, false, false, 0);
+    nav.pack_start(&bookmarks_menu(app), false, false, 0);
 
     nav.pack_start(&command_button(app, "zoom-out-symbolic", "Alejar (Ctrl+−)", "zoom-out"), false, false, 0);
     let zoom = gtk::Button::with_label("100 %");
@@ -219,6 +232,22 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
     );
     root.pack_start(&nav, false, true, 0);
 
+    let downloads = gtk::InfoBar::new();
+    downloads.set_show_close_button(true);
+    let download_text = gtk::Label::new(None);
+    download_text.set_xalign(0.0);
+    download_text.set_ellipsize(EllipsizeMode::Middle);
+    downloads.content_area().add(&download_text);
+    downloads.add_button("Abrir carpeta", gtk::ResponseType::Apply);
+    downloads.connect_response(|bar, response| {
+        if response == gtk::ResponseType::Apply {
+            open_downloads_folder();
+        }
+        bar.hide();
+    });
+    downloads.set_no_show_all(true);
+    root.pack_start(&downloads, false, true, 0);
+
     if video_codecs_missing() {
         root.pack_start(&codecs_warning(), false, true, 0);
     }
@@ -254,6 +283,10 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
             blocker_site,
             mem,
             window: gtk_window,
+            star,
+            downloads,
+            download_text,
+            download_dir: crate::downloads::downloads_dir(),
             last_tabs: Vec::new(),
             last_active: None,
         })
@@ -285,6 +318,7 @@ fn shortcut(ev: &gdk::EventKey) -> Option<&'static str> {
         _ if key == k::t => "new-tab",
         _ if key == k::w => "close-tab",
         _ if key == k::l => "focus-address",
+        _ if key == k::d => "toggle-bookmark",
         _ if key == k::plus || key == k::equal || key == k::KP_Add => "zoom-in",
         _ if key == k::minus || key == k::KP_Subtract => "zoom-out",
         _ if key == k::_0 || key == k::KP_0 => "zoom-reset",
@@ -350,6 +384,13 @@ pub fn update(app: &AppHandle, snap: &Snapshot) {
         });
         bar.zoom.set_label(&format!("{} %", (snap.zoom * 100.0).round()));
         bar.saver.set_active(snap.saver);
+        let (icon, tip) = if snap.bookmarked {
+            ("starred-symbolic", "Quitar de favoritos (Ctrl+D)")
+        } else {
+            ("non-starred-symbolic", "Añadir a favoritos (Ctrl+D)")
+        };
+        bar.star.set_image(Some(&gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Button)));
+        bar.star.set_tooltip_text(Some(tip));
         bar.blocker_global.set_active(snap.blocker);
         bar.blocker_site.set_active(snap.site_allowed);
         bar.blocker_site.set_sensitive(snap.blocker && snap.site.is_some());
@@ -505,4 +546,154 @@ fn codecs_warning() -> gtk::InfoBar {
         }
     });
     bar
+}
+
+// ---- Autocompletado de la barra de direcciones ----
+
+const COL_TITLE: u32 = 0;
+const COL_URL: u32 = 1;
+
+fn install_completion(app: &AppHandle, entry: &gtk::Entry) {
+    let model = gtk::ListStore::new(&[String::static_type(), String::static_type()]);
+    let completion = gtk::EntryCompletion::new();
+    completion.set_model(Some(&model));
+    completion.set_minimum_key_length(1);
+    completion.set_popup_set_width(true);
+
+    // La URL es la columna de texto estándar de la completación; el título va delante.
+    completion.set_text_column(COL_URL as i32);
+    let title = gtk::CellRendererText::new();
+    title.set_ellipsize(EllipsizeMode::End);
+    title.set_width_chars(28);
+    title.set_property("weight", 600i32);
+    completion.pack_start(&title, false);
+    completion.add_attribute(&title, "text", COL_TITLE as i32);
+    completion.reorder(&title, 0);
+
+    // Coincide si lo escrito aparece en el título o en la URL, sin distinguir mayúsculas.
+    completion.set_match_func(|c, key, iter| {
+        let Some(model) = c.model() else {
+            return false;
+        };
+        let key = key.to_lowercase();
+        let get = |col: u32| model.value(iter, col as i32).get::<String>().unwrap_or_default().to_lowercase();
+        get(COL_URL).contains(&key) || get(COL_TITLE).contains(&key)
+    });
+    {
+        let app = app.clone();
+        completion.connect_match_selected(move |_, model, iter| {
+            let url: String = model.value(iter, COL_URL as i32).get().unwrap_or_default();
+            spawn(&app, move |a| crate::navigate_input(a, &url));
+            Propagation::Stop
+        });
+    }
+    entry.set_completion(Some(&completion));
+
+    // El modelo se rellena al entrar en la barra: favoritos e historial más visitados.
+    let app = app.clone();
+    entry.connect_focus_in_event(move |_, _| {
+        model.clear();
+        for (title, url) in crate::suggestions(&app, 500) {
+            let title = if title.is_empty() { url.clone() } else { title };
+            model.insert_with_values(None, &[(COL_TITLE, &title), (COL_URL, &url)]);
+        }
+        Propagation::Proceed
+    });
+}
+
+// ---- Favoritos ----
+
+fn bookmarks_menu(app: &AppHandle) -> gtk::MenuButton {
+    let button = gtk::MenuButton::new();
+    button.set_relief(gtk::ReliefStyle::None);
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some("Favoritos"));
+    button.set_image(Some(&gtk::Image::from_icon_name(
+        Some("user-bookmarks-symbolic"),
+        gtk::IconSize::Button,
+    )));
+    let popover = gtk::Popover::new(Some(&button));
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    list.set_border_width(8);
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_max_content_height(420);
+    scroller.add(&list);
+    scroller.set_min_content_width(280);
+    scroller.set_propagate_natural_width(true);
+    // GtkPopover no muestra a sus hijos por sí solo: sin esto se abre vacío.
+    scroller.show_all();
+    popover.add(&scroller);
+    button.set_popover(Some(&popover));
+
+    // La lista se construye cada vez que se abre: siempre al día y sin coste mientras está cerrada.
+    let app = app.clone();
+    let pop = popover.clone();
+    popover.connect_show(move |_| {
+        for child in list.children() {
+            list.remove(&child);
+        }
+        let bookmarks = crate::bookmarks(&app);
+        if bookmarks.is_empty() {
+            let empty = gtk::Label::new(Some(
+                "Aún no hay favoritos.\nPulsa la estrella (Ctrl+D) para guardar la página actual.",
+            ));
+            empty.style_context().add_class("dim-label");
+            empty.set_justify(gtk::Justification::Center);
+            empty.set_margin(12);
+            list.pack_start(&empty, false, false, 0);
+        }
+        for b in bookmarks {
+            let label = gtk::Label::new(Some(if b.title.is_empty() { &b.url } else { &b.title }));
+            label.set_ellipsize(EllipsizeMode::End);
+            label.set_max_width_chars(45);
+            label.set_width_chars(24);
+            label.set_xalign(0.0);
+            let item = gtk::Button::new();
+            item.set_relief(gtk::ReliefStyle::None);
+            item.add(&label);
+            item.set_tooltip_text(Some(&b.url));
+            let (app, pop, url) = (app.clone(), pop.clone(), b.url.clone());
+            item.connect_clicked(move |_| {
+                pop.popdown();
+                let url = url.clone();
+                spawn(&app, move |a| crate::navigate_input(a, &url));
+            });
+            list.pack_start(&item, false, false, 0);
+        }
+        list.show_all();
+    });
+    button
+}
+
+// ---- Descargas ----
+
+pub fn download_finished(name: &str, dir: &std::path::Path, success: bool) {
+    BAR.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some(bar) = b.as_mut() else {
+            return;
+        };
+        bar.download_dir = dir.to_path_buf();
+        if success {
+            bar.downloads.set_message_type(gtk::MessageType::Info);
+            bar.download_text.set_text(&format!("Descarga completada: {name}"));
+        } else {
+            bar.downloads.set_message_type(gtk::MessageType::Error);
+            bar.download_text.set_text(&format!(
+                "No se pudo descargar {name}. Comprueba la conexión y vuelve a intentarlo."
+            ));
+        }
+        // Estaba excluida de show_all() para no salir al arrancar: se habilita antes de mostrarla.
+        bar.downloads.set_no_show_all(false);
+        bar.downloads.show_all();
+    });
+}
+
+fn open_downloads_folder() {
+    let dir = BAR.with(|b| b.borrow().as_ref().map(|b| b.download_dir.clone()));
+    if let Some(uri) = dir.and_then(|d| gtk::glib::filename_to_uri(d, None).ok()) {
+        let _ = gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE);
+    }
 }
