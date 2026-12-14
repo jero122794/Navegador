@@ -37,11 +37,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev patchelf
       # Los tests son lógica independiente de la plataforma: basta con ejecutarlos en Linux.
-      # En release reutilizan las dependencias ya compiladas para el empaquetado.
+      # En debug: en release el binario de test se enlaza con LTO completo (≈75 s más).
       - name: Tests
         if: runner.os == 'Linux'
         working-directory: src-tauri
-        run: cargo test --release
+        run: cargo test
       # tauri-cli precompilado desde npm: evita compilarlo con cargo install en cada ejecución.
       # Fijar la versión mantiene las compilaciones reproducibles.
       - name: Empaquetar
