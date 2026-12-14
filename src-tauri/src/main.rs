@@ -375,11 +375,18 @@ fn fit_to_monitor(window: &tauri::Window) {
     let Ok(Some(monitor)) = window.current_monitor() else {
         return;
     };
-    let area = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
+    let scale = monitor.scale_factor();
+    let origin = monitor.work_area().position.to_logical::<f64>(scale);
+    let area = monitor.work_area().size.to_logical::<f64>(scale);
     let w = (area.width * 0.85).min(1200.0).max(480.0);
     let h = (area.height * 0.85).min(800.0).max(320.0);
     let _ = window.set_size(LogicalSize::new(w, h));
-    let _ = window.center();
+    // Posición calculada a mano: `center()` usa el tamaño anterior si GTK aún no ha
+    // aplicado el nuevo, y en X11 la ventana quedaba medio fuera de la pantalla.
+    let _ = window.set_position(LogicalPosition::new(
+        origin.x + (area.width - w) / 2.0,
+        origin.y + (area.height - h) / 2.0,
+    ));
 }
 
 /// Ajusta las webviews al nuevo tamaño de la ventana (macOS y Windows).
@@ -432,6 +439,34 @@ fn maintenance_loop(app: AppHandle) {
                     push_ui(&app);
                 }
             }
+            // El motor no siempre notifica el título en la primera carga: se lee también aquí.
+            let app2 = app.clone();
+            let _ = v.eval_with_callback("[document.title, document.readyState]", move |json| {
+                let Ok((title, ready)) = serde_json::from_str::<(String, String)>(&json) else {
+                    return;
+                };
+                let changed = {
+                    let state = app2.state::<Shared>();
+                    let mut b = state.lock().unwrap();
+                    let id = b.active;
+                    match id.and_then(|id| b.tab_mut(id)) {
+                        Some(t) => {
+                            let loading = ready != "complete";
+                            let new_title = !title.is_empty() && t.info.title != title;
+                            if new_title {
+                                t.info.title = title;
+                            }
+                            let new_loading = t.info.loading != loading;
+                            t.info.loading = loading;
+                            new_title || new_loading
+                        }
+                        None => false,
+                    }
+                };
+                if changed {
+                    push_ui(&app2);
+                }
+            });
         }
 
         if ticks % 15 != 0 {
