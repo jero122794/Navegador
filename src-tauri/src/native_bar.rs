@@ -172,6 +172,10 @@ pub fn install(window: &tauri::Window, app: &AppHandle) -> tauri::Result<()> {
     );
     root.pack_start(&nav, false, true, 0);
 
+    if video_codecs_missing() {
+        root.pack_start(&codecs_warning(), false, true, 0);
+    }
+
     crate::linux_layout::install_top(&vbox, &root);
 
     // Atajos: el manejador de la ventana se ejecuta antes que el de la webview con el foco,
@@ -385,4 +389,55 @@ fn rebuild_tabs(app: &AppHandle, bar: &Bar, snap: &Snapshot) {
         bar.tabs_box.pack_start(&tab, false, false, 0);
     }
     bar.tabs_box.show_all();
+}
+
+const CODECS_CMD: &str = "sudo apt install gstreamer1.0-plugins-bad gstreamer1.0-libav";
+
+/// WebKitGTK reproduce vídeo con GStreamer. Sin los parsers de plugins-bad (Opus) ni libav
+/// (H.264, AAC), YouTube y muchas webs responden "este navegador no puede reproducir el vídeo".
+fn video_codecs_missing() -> bool {
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("GST_PLUGIN_SYSTEM_PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    dirs.extend(
+        [
+            "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+            "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+            "/usr/lib64/gstreamer-1.0",
+            "/usr/lib/gstreamer-1.0",
+        ]
+        .map(std::path::PathBuf::from),
+    );
+    let has = |file: &str| dirs.iter().any(|d| d.join(file).exists());
+    // Si no se encuentra ningún directorio de GStreamer, no se avisa: mejor callar que acertar mal.
+    if !dirs.iter().any(|d| d.is_dir()) {
+        return false;
+    }
+    !(has("libgstopusparse.so") && has("libgstlibav.so"))
+}
+
+fn codecs_warning() -> gtk::InfoBar {
+    let bar = gtk::InfoBar::new();
+    bar.set_message_type(gtk::MessageType::Warning);
+    bar.set_show_close_button(true);
+    let text = gtk::Label::new(None);
+    text.set_markup(&format!(
+        "Faltan códecs de vídeo: YouTube y otras webs no podrán reproducir vídeos. \
+         Para instalarlos, ejecuta <tt>{CODECS_CMD}</tt> (o el equivalente de tu distribución) y reinicia Brisa."
+    ));
+    text.set_line_wrap(true);
+    text.set_xalign(0.0);
+    text.set_selectable(true);
+    bar.content_area().add(&text);
+    if let Some(copy) = bar.add_button("Copiar comando", gtk::ResponseType::Apply) {
+        copy.set_tooltip_text(Some(CODECS_CMD));
+    }
+    bar.connect_response(|bar, response| {
+        if response == gtk::ResponseType::Apply {
+            gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(CODECS_CMD);
+        } else {
+            bar.hide();
+        }
+    });
+    bar
 }

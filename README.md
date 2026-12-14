@@ -43,6 +43,12 @@ Linux (Debian/Ubuntu):
 sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
 ```
 
+Para reproducir vídeo (YouTube y similares), WebKitGTK necesita los códecs de GStreamer. Sin ellos, las webs responden «este navegador no puede reproducir este vídeo». Brisa avisa al arrancar si faltan, y el `.deb` los instala como recomendados:
+
+```bash
+sudo apt-get install -y gstreamer1.0-plugins-bad gstreamer1.0-libav
+```
+
 ```bash
 cd src-tauri && cargo run --release -- https://example.com
 ```
