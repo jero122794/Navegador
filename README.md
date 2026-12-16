@@ -27,7 +27,7 @@ Navegador ligero para **Linux y macOS** (Windows funciona, pero no es prioritari
   - El menú tiene dos opciones: desactivar el bloqueo en general o **permitir anuncios solo en la web actual**. La etiqueta del botón indica el estado de la web activa: «Bloqueo», «Permitido aquí» o «Sin bloqueo».
   - En `~/.config/brisa/` puedes editar dos archivos, con un dominio por línea y `#` para comentarios:
     - `bloqueo-extra.txt`: dominios adicionales que bloquear.
-    - `bloqueo-excepciones.txt`: webs donde no se bloquea nada. El menú lo mantiene por ti; una excepción incluye los subdominios.
+    - `bloqueo-excepciones.txt`: webs donde no se bloquea nada. El menú lo mantiene por ti; una excepción incluye los subdominios. La primera vez se crea con `youtube.com` incluido (ver «Limitaciones conocidas»).
 
     Si editas los archivos a mano, los cambios se aplican al reiniciar Brisa.
 
@@ -125,3 +125,4 @@ Estas cifras salen de una pantalla virtual con renderizado por software, que inf
 - Linux: sin DRM (Netflix, Spotify Web), y WebRTC depende de cómo la distro compiló WebKitGTK.
 - macOS: abrir el inspector desde código usa una API privada, así que no se puede publicar en la App Store.
 - En las SPA la URL se sincroniza por sondeo, una vez por segundo.
+- **YouTube y el bloqueador:** el bloqueo por dominio no quita los anuncios de vídeo de YouTube, que se sirven desde sus propios dominios. Además, con el bloqueo activo, Brisa se cerraba de forma intermitente en YouTube con WebKitGTK 2.52 (causa sin confirmar: no se reproduce sin acceso a YouTube y Valgrind no detecta errores de memoria en el código de Brisa). Por eso `youtube.com` viene como excepción. Si se quita y Brisa se cierra en YouTube, la sesión se restaura sin cargar páginas.

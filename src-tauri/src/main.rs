@@ -1116,6 +1116,7 @@ fn main() {
         std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
     }
     let crashed = store::mark_running();
+    blocker::seed_exceptions();
     let browser = Browser {
         crashed,
         saver: settings.saver,

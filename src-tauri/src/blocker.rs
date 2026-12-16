@@ -112,19 +112,44 @@ pub fn rules_json(extra: &[String], exceptions: &[String]) -> String {
     serde_json::Value::Array(rules).to_string()
 }
 
-/// Lee un archivo de dominios: uno por línea, `#` para comentarios.
+/// Dominios de un archivo de lista: uno por línea, `#` para comentarios.
+fn parse_domains(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
 pub fn read_domain_file(name: &str) -> Vec<String> {
     let Some(dir) = crate::settings::config_dir() else {
         return Vec::new();
     };
     std::fs::read_to_string(dir.join(name))
-        .map(|s| {
-            s.lines()
-                .map(|l| l.split('#').next().unwrap_or("").trim().to_ascii_lowercase())
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
+        .map(|s| parse_domains(&s))
         .unwrap_or_default()
+}
+
+/// Excepciones con las que empieza Brisa. Se escriben en el archivo la primera vez, así que el
+/// usuario puede quitarlas desde el menú «Bloqueo» como cualquier otra.
+const DEFAULT_EXCEPTIONS: &str = "\
+# Webs donde Brisa no bloquea anuncios. Un dominio por línea; incluye sus subdominios.
+#
+# youtube.com viene incluido por dos motivos:
+# - Sus anuncios de vídeo se sirven desde sus propios dominios: el bloqueo por dominio no los quita.
+# - Con el bloqueo activo, Brisa se cerraba de forma intermitente en YouTube (WebKitGTK 2.52).
+youtube.com
+";
+
+/// Crea el archivo de excepciones con los valores iniciales si aún no existe.
+pub fn seed_exceptions() {
+    let Some(dir) = crate::settings::config_dir() else {
+        return;
+    };
+    let path = dir.join(EXCEPTIONS_FILE);
+    if !path.exists() && std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(path, DEFAULT_EXCEPTIONS);
+    }
 }
 
 pub const EXCEPTIONS_FILE: &str = "bloqueo-excepciones.txt";
@@ -203,6 +228,16 @@ mod tests {
         let last = rules.last().unwrap();
         assert_eq!(last["action"]["type"], "ignore-previous-rules");
         assert_eq!(last["trigger"]["if-domain"][0], "*periodico.es");
+    }
+
+    #[test]
+    fn excepciones_iniciales() {
+        assert_eq!(parse_domains(DEFAULT_EXCEPTIONS), ["youtube.com"]);
+        let site = site_of("https://www.youtube.com/watch?v=x").unwrap();
+        assert!(is_allowed(&site, &parse_domains(DEFAULT_EXCEPTIONS)));
+        assert!(is_allowed("m.youtube.com", &parse_domains(DEFAULT_EXCEPTIONS)));
+        // Quitarla desde el menú conserva los comentarios y deja la lista vacía.
+        assert!(parse_domains(&edit_exceptions(DEFAULT_EXCEPTIONS, "youtube.com", false)).is_empty());
     }
 
     #[test]
